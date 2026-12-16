@@ -10,6 +10,8 @@ members = [
     "crates/bsxx-tool",
     "crates/bsxx-player",
     "crates/bsxx-android",
+    # Mikage: the C interface for the iOS app.
+    "crates/bsxx-mobile",
 ]
 
 [workspace.package]

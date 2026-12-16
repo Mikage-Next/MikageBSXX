@@ -21,11 +21,14 @@ mod gaps;
 mod hide;
 mod map;
 mod menu;
+// Mikage (GPL-3.0-or-later): helpers for the app's button bar.
+mod mikage;
 mod plainmap;
 mod pointer;
 mod skip;
 pub use dress::KEY_F7;
 pub use map::{UI_MODE_CUSTOM_MAP, UI_MODE_NORMAL};
+pub use mikage::HostCommand;
 pub use plainmap::UI_MODE_PLAIN_MAP;
 
 pub type Result<T> = std::result::Result<T, Error>;

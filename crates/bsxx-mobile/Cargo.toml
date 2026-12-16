@@ -1,0 +1,30 @@
+[package]
+name = "bsxx-mobile"
+description = "C interface for app hosts (iOS): runs a BSXX game and hands its picture and sound to the host. Header: platform/ios/include/bsxx_mobile.h"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+name = "bsxx_mobile"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "bsxx-mobile-run"
+path = "src/bin/bsxx-mobile-run.rs"
+
+[dependencies]
+bsxx-audio = { path = "../bsxx-audio" }
+bsxx-format = { path = "../bsxx-format" }
+bsxx-vm = { path = "../bsxx-vm" }
+bsxx-runtime = { path = "../bsxx-runtime" }
+ab_glyph = "0.2.33"
+ttf-parser = "0.25"
+png = "0.17"
+
+# The player's audio.rs is shared as it is; its `audio` feature (the cpal
+# output) is not built here.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("audio"))'] }

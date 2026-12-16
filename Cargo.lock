@@ -238,6 +238,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "bsxx-mobile"
+version = "0.1.0"
+dependencies = [
+ "ab_glyph",
+ "bsxx-audio",
+ "bsxx-format",
+ "bsxx-runtime",
+ "bsxx-vm",
+ "png",
+ "ttf-parser",
+]
+
+[[package]]
 name = "bsxx-movie"
 version = "0.1.0"
 dependencies = [
