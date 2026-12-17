@@ -24,6 +24,9 @@ enum Backend {
 #[derive(Clone)]
 pub struct GameFiles {
     backend: Backend,
+    /// Mikage (GPL-3.0-or-later): folders whose files replace the game's
+    /// (a translation patch beside a disc image), first one wins.
+    overlays: Vec<PathBuf>,
     /// Text for [`GameFiles::describe`].
     label: String,
 }
@@ -103,6 +106,7 @@ impl GameFiles {
             let label = root.display().to_string();
             Ok(GameFiles {
                 backend: Backend::Dir(root),
+                overlays: Vec::new(),
                 label,
             })
         } else if iso::is_iso_file(path) {
@@ -124,6 +128,7 @@ impl GameFiles {
         let label = format!("{name}:/{}", inner.trim_end_matches('/'));
         Ok(GameFiles {
             backend: Backend::Iso { image, root },
+            overlays: Vec::new(),
             label,
         })
     }
@@ -143,12 +148,53 @@ impl GameFiles {
         self.label.clone()
     }
 
-    /// Every file below the game root, sorted by path.
+    /// Mikage (GPL-3.0-or-later): adds overlay folders, laid over the game
+    /// root. A file in an overlay (same relative path, any case) is used
+    /// instead of the game's own; earlier folders win over later ones.
+    /// Folders that don't exist, or are the game root itself, are skipped.
+    pub fn with_overlays(mut self, dirs: impl IntoIterator<Item = PathBuf>) -> GameFiles {
+        let root = self.root_dir().map(Path::to_path_buf);
+        for dir in dirs {
+            if dir.is_dir() && Some(&dir) != root.as_ref() && !self.overlays.contains(&dir) {
+                self.overlays.push(dir);
+            }
+        }
+        self
+    }
+
+    /// Mikage (GPL-3.0-or-later): the overlay folders, first one wins.
+    pub fn overlays(&self) -> &[PathBuf] {
+        &self.overlays
+    }
+
+    /// Mikage (GPL-3.0-or-later): the overlay file that replaces `rel`.
+    fn overlay_file(&self, rel: &str) -> Option<PathBuf> {
+        self.overlays
+            .iter()
+            .filter_map(|dir| lookup_dir(dir, rel))
+            .find(|p| p.is_file())
+    }
+
+    /// Every file below the game root, sorted by path. With overlays, an
+    /// overlay file replaces the game file of the same path (any case).
     pub fn files(&self) -> Result<Vec<FileInfo>> {
         let mut out = Vec::new();
         match &self.backend {
             Backend::Dir(dir) => walk_dir(dir, "", 0, &mut out)?,
             Backend::Iso { image, root } => walk_iso(image, *root, "", &mut out),
+        }
+        // Mikage (GPL-3.0-or-later): overlay files, the first folder winning.
+        if !self.overlays.is_empty() {
+            let mut seen = std::collections::HashMap::new();
+            for dir in self.overlays.iter().rev() {
+                let mut layer = Vec::new();
+                walk_dir(dir, "", 0, &mut layer)?;
+                for f in layer {
+                    seen.insert(lower(&f.path), f);
+                }
+            }
+            out.retain(|f| !seen.contains_key(&lower(&f.path)));
+            out.extend(seen.into_values());
         }
         out.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(out)
@@ -156,6 +202,9 @@ impl GameFiles {
 
     /// Opens a file; `Error::Io` with `NotFound` when it is missing.
     pub fn open_file(&self, rel: &str) -> Result<GameFile> {
+        if let Some(path) = self.overlay_file(rel) {
+            return Ok(GameFile::Disk(File::open(path)?));
+        }
         match &self.backend {
             Backend::Dir(dir) => {
                 let path = lookup_dir(dir, rel).ok_or_else(|| not_found(rel, &self.label))?;
@@ -183,6 +232,13 @@ impl GameFiles {
 
     /// True when a file or folder of that name exists.
     pub fn exists(&self, rel: &str) -> bool {
+        if self
+            .overlays
+            .iter()
+            .any(|dir| lookup_dir(dir, rel).is_some())
+        {
+            return true;
+        }
         match &self.backend {
             Backend::Dir(dir) => lookup_dir(dir, rel).is_some(),
             Backend::Iso { image, root } => image.find_from(*root, rel).is_some(),
@@ -224,6 +280,7 @@ pub fn resolve(path: &Path) -> Result<(GameFiles, String)> {
         return Ok((
             GameFiles {
                 backend: Backend::Dir(dir),
+                overlays: Vec::new(),
                 label,
             },
             name,
@@ -269,6 +326,7 @@ pub fn resolve(path: &Path) -> Result<(GameFiles, String)> {
     Ok((
         GameFiles {
             backend: Backend::Iso { image, root: 0 },
+            overlays: Vec::new(),
             label: format!("{name}:/"),
         },
         rest,
@@ -479,6 +537,54 @@ mod tests {
         assert!(rest.is_empty());
         assert_eq!(g4.files().unwrap().len(), 3);
         fs::remove_file(path).unwrap();
+    }
+
+    // Mikage (GPL-3.0-or-later): a patch folder laid over an image.
+    #[test]
+    fn overlay_replaces_image_files() {
+        let data = image(
+            &[Item::Dir(
+                "Game",
+                vec![
+                    Item::File("BSXX.DAT", b"original"),
+                    Item::File("bsxx.cfg", b"cfg"),
+                    Item::Dir("Data", vec![Item::File("Pics.bsa", b"pics")]),
+                ],
+            )],
+            true,
+            1 << 20,
+        );
+        let dir = temp("overlay");
+        let _ = fs::remove_dir_all(&dir);
+        let patch = dir.join("patch");
+        let second = dir.join("second");
+        fs::create_dir_all(patch.join("DATA")).unwrap();
+        fs::create_dir_all(&second).unwrap();
+        let path = dir.join("game.iso");
+        fs::write(&path, &data).unwrap();
+        fs::write(patch.join("bsxx.dat"), b"translated").unwrap();
+        fs::write(patch.join("DATA/pics.BSA"), b"new pics").unwrap();
+        fs::write(patch.join("extra.txt"), b"extra").unwrap();
+        fs::write(second.join("BSXX.DAT"), b"loses").unwrap();
+        fs::write(second.join("bsxx.cfg"), b"cfg 2").unwrap();
+
+        let plain = GameFiles::open(&path).unwrap();
+        assert_eq!(plain.read("bsxx.dat").unwrap(), b"original");
+        let g = plain.with_overlays([patch.clone(), second.clone(), dir.join("missing")]);
+        assert_eq!(g.overlays(), [patch.clone(), second.clone()]);
+        assert_eq!(g.read("bsxx.dat").unwrap(), b"translated");
+        assert_eq!(g.read("Data\\Pics.bsa").unwrap(), b"new pics");
+        assert_eq!(g.read("bsxx.cfg").unwrap(), b"cfg 2");
+        assert!(g.exists("extra.txt"));
+        assert!(!g.exists("nope.txt"));
+        let files = g.files().unwrap();
+        let names: Vec<_> = files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(
+            names,
+            ["DATA/pics.BSA", "bsxx.cfg", "bsxx.dat", "extra.txt"]
+        );
+        assert_eq!(files[2].size, 10);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

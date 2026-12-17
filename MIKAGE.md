@@ -26,6 +26,14 @@ queue the app's audio thread pulls at 48 kHz. The header is
   load, backlog, save and load screens) with the gates of the game menu's
   buttons.
 
+- `crates/bsxx-format/src/game.rs`: overlay folders on `GameFiles`
+  (`with_overlays`, marked `Mikage` in the file). A disc image kept in a
+  folder is played with that folder laid over it, so a translation patch's
+  loose files (`bsxx.dat`, `bsxx.cfg`, a `.bsa`) replace the image's
+  without changing the image. A subfolder holding `bsxx.dat` (a patch
+  unpacked into a folder of its own) comes first; `savedata` and `save`
+  are never overlays.
+
 Build for the app:
 
     cargo build -p bsxx-mobile --release --target aarch64-apple-ios

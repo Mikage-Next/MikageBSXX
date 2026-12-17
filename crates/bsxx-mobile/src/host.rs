@@ -87,26 +87,36 @@ pub fn order_fonts(fonts: &[HostFont], lang: Lang, named_style: Style) -> Vec<Ho
     out
 }
 
-/// The game a path names: the path itself when it is an image or a folder
-/// with `bsxx.dat` (below it too), else the first image in the folder (by
-/// name) that holds `bsxx.dat`. Folders are looked into one level for
-/// images, as the app keeps a disc image in a game folder of its own.
-pub fn find_game(path: &Path) -> Result<PathBuf, String> {
+/// Where a game is: its folder or disc image, and the folders laid over it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GameLocation {
+    pub path: PathBuf,
+    /// Folders whose files replace the game's, first one wins: a
+    /// translation patch copied next to a disc image (see [`overlays_for`]).
+    pub overlays: Vec<PathBuf>,
+}
+
+/// The game a path names. An image is the game. In a folder, the first
+/// disc image (by name) that holds `bsxx.dat` is the game, with the folder
+/// laid over it, so loose files there (a translation patch's `bsxx.dat`,
+/// `bsxx.cfg`, ...) replace the image's. Without one, a folder with
+/// `bsxx.dat` (below it too) is the game.
+pub fn find_game(path: &Path) -> Result<GameLocation, String> {
     if !path.exists() {
         return Err(format!("{} does not exist", path.display()));
     }
     if !path.is_dir() {
         return if iso::is_iso_file(path) {
-            Ok(path.to_path_buf())
+            Ok(GameLocation {
+                path: path.to_path_buf(),
+                overlays: path.parent().map(overlays_for).unwrap_or_default(),
+            })
         } else {
             Err(format!(
                 "{} is not a folder or a disc image",
                 path.display()
             ))
         };
-    }
-    if game::GameFiles::open(path).is_ok_and(|g| g.exists("bsxx.dat")) {
-        return Ok(path.to_path_buf());
     }
     let mut images: Vec<PathBuf> = std::fs::read_dir(path)
         .map_err(|e| format!("{}: {e}", path.display()))?
@@ -117,13 +127,52 @@ pub fn find_game(path: &Path) -> Result<PathBuf, String> {
     images.sort();
     for image in images {
         if game::GameFiles::open(&image).is_ok_and(|g| g.exists("bsxx.dat")) {
-            return Ok(image);
+            return Ok(GameLocation {
+                path: image,
+                overlays: overlays_for(path),
+            });
         }
+    }
+    if game::GameFiles::open(path).is_ok_and(|g| g.exists("bsxx.dat")) {
+        return Ok(GameLocation {
+            path: path.to_path_buf(),
+            overlays: Vec::new(),
+        });
     }
     Err(format!(
         "{}: no bsxx.dat in the folder or in a disc image there",
         path.display()
     ))
+}
+
+/// The overlay folders for a disc image kept in `folder`: each direct
+/// subfolder holding a loose `bsxx.dat` (a patch unpacked into a folder of
+/// its own, by name), then the folder itself. Save folders are skipped.
+pub fn overlays_for(folder: &Path) -> Vec<PathBuf> {
+    let mut subs: Vec<PathBuf> = std::fs::read_dir(folder)
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    let name = p.file_name().map(|n| n.to_string_lossy().to_lowercase());
+                    p.is_dir()
+                        && !matches!(name.as_deref(), Some("savedata" | "save"))
+                        && has_file(p, "bsxx.dat")
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    subs.sort();
+    subs.push(folder.to_path_buf());
+    subs
+}
+
+fn has_file(dir: &Path, name: &str) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|rd| {
+        rd.flatten().any(|e| {
+            e.file_name().to_string_lossy().eq_ignore_ascii_case(name) && e.path().is_file()
+        })
+    })
 }
 
 /// Disc image names the folder search opens: `.iso`, `.img` and `.mdf`
@@ -219,9 +268,15 @@ impl Host {
     /// Opens the game at `path` (a folder or an image, see [`find_game`]).
     /// `save_dir` None: the game's own save folder.
     pub fn open(path: &Path, save_dir: Option<&Path>) -> Result<Host, String> {
-        let game_path = find_game(path)?;
-        let files = game::GameFiles::open(&game_path).map_err(|e| e.to_string())?;
+        let location = find_game(path)?;
+        let game_path = location.path;
+        let files = game::GameFiles::open(&game_path)
+            .map_err(|e| e.to_string())?
+            .with_overlays(location.overlays);
         log::info("open", &format!("game {}", files.describe()));
+        for dir in files.overlays() {
+            log::info("open", &format!("overlay {}", dir.display()));
+        }
         let data_dir = files.root_dir().map(Path::to_path_buf);
         let dat = files
             .read("bsxx.dat")
@@ -605,7 +660,35 @@ mod tests {
         std::fs::write(dir.join("x.iso"), b"not an image").unwrap();
         assert!(find_game(&dir).is_err());
         std::fs::write(dir.join("BSXX.DAT"), b"").unwrap();
-        assert_eq!(find_game(&dir).unwrap(), dir);
+        assert_eq!(find_game(&dir).unwrap().path, dir);
+        assert!(find_game(&dir).unwrap().overlays.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_patch_next_to_an_image_is_laid_over_it() {
+        use bsxx_format::iso::build::{image, Item};
+        let dir = std::env::temp_dir().join(format!("bsxx-mobile-overlay-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("savedata")).unwrap();
+        std::fs::create_dir_all(dir.join("CHS")).unwrap();
+        let data = image(&[Item::File("BSXX.DAT", b"original")], true, 1 << 20);
+        std::fs::write(dir.join("Game.iso"), &data).unwrap();
+        std::fs::write(dir.join("savedata/bsxx.dat"), b"not a patch").unwrap();
+        // A patch copied into the game folder: the folder holds both the
+        // image and a loose bsxx.dat, and the image is still the game.
+        std::fs::write(dir.join("bsxx.dat"), b"patched").unwrap();
+        let found = find_game(&dir).unwrap();
+        assert_eq!(found.path, dir.join("Game.iso"));
+        assert_eq!(found.overlays, [dir.clone()]);
+        // A patch unpacked into a folder of its own wins over loose files.
+        std::fs::write(dir.join("CHS/bsxx.dat"), b"chs").unwrap();
+        let found = find_game(&dir.join("Game.iso")).unwrap();
+        assert_eq!(found.overlays, [dir.join("CHS"), dir.clone()]);
+        let files = bsxx_format::game::GameFiles::open(&found.path)
+            .unwrap()
+            .with_overlays(found.overlays);
+        assert_eq!(files.read("bsxx.dat").unwrap(), b"chs");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

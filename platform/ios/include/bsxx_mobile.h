@@ -33,7 +33,11 @@ typedef struct BsxxAudio BsxxAudio;
 
 typedef struct {
     uint32_t struct_size;   /* sizeof(BsxxConfig) */
-    const char *game_path;  /* the game folder, or a disc image */
+    const char *game_path;  /* the game folder, or a disc image. A disc
+                               image is played with the folder around it
+                               laid over it: loose files there (a patch's
+                               bsxx.dat, bsxx.cfg, ...) and in a subfolder
+                               holding bsxx.dat replace the image's. */
     const char *save_dir;   /* saves and settings (common.dat, no001...), or
                                NULL for the game's own save folder. A folder
                                that does not exist yet is created, and the
