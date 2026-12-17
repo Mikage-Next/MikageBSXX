@@ -262,6 +262,8 @@ pub struct Host {
     served: u64,
     pipe: Arc<Mutex<Pipe>>,
     buttons: (bool, bool),
+    /// Ctrl held by the app (its Skip quick action).
+    ctrl: bool,
 }
 
 impl Host {
@@ -382,6 +384,7 @@ impl Host {
             served: 0,
             pipe: Arc::new(Mutex::new(Pipe::new(OUTPUT_RATE))),
             buttons: (false, false),
+            ctrl: false,
         };
         host.capture_frame();
         Ok(host)
@@ -411,6 +414,13 @@ impl Host {
     pub fn step(&mut self, dt_ms: u64) -> Status {
         if self.status != Status::Running {
             return self.status;
+        }
+        // A held Ctrl key repeats on Windows, and the game starts skip at
+        // the next message wait on each repeat. The app sends one key down,
+        // so it repeats here: skip starts once the game reaches a message,
+        // and starts again after a choice or a screen stopped it.
+        if self.ctrl {
+            self.session.set_ctrl(true);
         }
         if let Err(e) = self.session.advance(dt_ms.min(MAX_STEP_MS)) {
             self.fail(e.to_string());
@@ -525,6 +535,7 @@ impl Host {
             9 => KeyCode::PageUp,
             10 => KeyCode::PageDown,
             11 => {
+                self.ctrl = down;
                 self.session.set_ctrl(down);
                 return;
             }
@@ -586,6 +597,7 @@ impl Host {
         }
         self.buttons = (false, false);
         self.session.set_buttons(false, false);
+        self.ctrl = false;
         self.session.set_ctrl(false);
         self.write_common();
     }
