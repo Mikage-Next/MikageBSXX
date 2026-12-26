@@ -51,3 +51,7 @@ last picture as a PNG:
 
 Upstream's GitHub workflows (tests, desktop and phone releases) are left
 out on this branch; the Mikage app builds the framework itself.
+- `third_party/lua-src`: lua-src 551.1.1 with only Lua 5.2, patched in through
+  `[patch.crates-io]`. Its `os.execute` fails on iOS, which has no `system()`
+  (stock Lua 5.2 does not compile for iOS). Drop it once lua-src handles iOS
+  for 5.2.

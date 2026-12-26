@@ -20,3 +20,7 @@ edition = "2021"
 license = "GPL-3.0-or-later"
 rust-version = "1.88"
 repository = "https://github.com/itsCheney/bsxx-rs"
+
+# Mikage: Lua 5.2 that builds for iOS (third_party/lua-src).
+[patch.crates-io]
+lua-src = { path = "third_party/lua-src" }
