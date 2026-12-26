@@ -62,7 +62,7 @@ usage: bsxx-tool <command> ...
   save <file> [--script S] [--gen Y] decode a save file (common.dat or a slot
                                      no###); S is a bsxx.dat, game folder or
                                      disc image whose script hash is checked;
-                                     Y (2014, 2016, 2018, 2020, 2022) forces the generation
+                                     Y (2012, 2014, 2016, 2018, 2020, 2022) forces the generation
                                      of a slot file
   diff <expected> <actual> [options] compare two traces call by call; exit 1 if
                                      they differ. Options: --ignore F,.. (tick,
@@ -235,7 +235,7 @@ fn load_script(file: &Path) -> Result<script::Script, Box<dyn std::error::Error>
 
 fn script_info(file: &Path) -> Res {
     let s = load_script(file)?;
-    out!("BSXScript 3.{}", s.minor);
+    out!("BSXScript {}.{}", s.version.0, s.version.1);
     outp!("header 0x10..0x38:");
     for at in (0x10..0x38).step_by(4) {
         outp!(" {:x}", s.header_field(at).unwrap_or(0));
@@ -329,7 +329,7 @@ struct Tally {
     files: usize,
     images: usize,
     scripts: usize,
-    script_versions: BTreeMap<u8, usize>,
+    script_versions: BTreeMap<(u8, u8), usize>,
     archive_versions: BTreeMap<u16, usize>,
     image_kinds: BTreeMap<String, usize>,
     empty_compositions: usize,
@@ -363,7 +363,7 @@ fn check(dir: &Path) -> Res {
                 }
                 Err(e) => t.errors.push(format!("{name}: {e}")),
             }
-        } else if bsg::is_bsg(&head) || script::minor_version(&head).is_some() {
+        } else if bsg::is_bsg(&head) || script::version(&head).is_some() {
             check_data(&mut t, &name, &game.read(&name)?);
         }
     }
@@ -411,9 +411,15 @@ fn check_data(t: &mut Tally, name: &str, data: &[u8]) {
         if let Err(e) = res {
             t.errors.push(format!("{name}: {e}"));
         }
-    } else if let Some(minor) = script::minor_version(data) {
+    } else if bsg::is_picture(data) {
+        t.images += 1;
+        *t.image_kinds.entry("bitmap".into()).or_default() += 1;
+        if let Err(e) = bsg::decode_all(data) {
+            t.errors.push(format!("{name}: {e}"));
+        }
+    } else if let Some(version) = script::version(data) {
         t.scripts += 1;
-        *t.script_versions.entry(minor).or_default() += 1;
+        *t.script_versions.entry(version).or_default() += 1;
         let res = script::Script::parse(data.to_vec()).and_then(|s| {
             let labels = s.labels()?;
             t.labels += labels.len();
@@ -654,6 +660,15 @@ fn op_char(op: u32) -> String {
     }
 }
 
+/// `columns x rows` of each table.
+fn table_sizes(t: &[bsxx_format::save::TableCells]) -> String {
+    let sizes: Vec<String> = t
+        .iter()
+        .map(|t| format!("{}x{}", t.columns, t.rows))
+        .collect();
+    sizes.join(" ")
+}
+
 fn save_command(a: &[&str]) -> Res {
     let mut file = None;
     let mut script_arg = None;
@@ -778,8 +793,11 @@ fn save_command(a: &[&str]) -> Res {
             c.museum.iter().map(Vec::len).collect::<Vec<_>>(),
             c.flag_table.count
         );
-        if let Some(t) = &c.tree {
-            out!("common tree: {} nodes", t.len());
+        if !c.switches.is_empty() {
+            out!("switch bytes {:?}", c.switches);
+        }
+        if let Some(t) = &c.tables {
+            out!("common data tables {}", table_sizes(t));
         }
         if let Some(u) = &c.unlock {
             out!("unlock: {} entries", u.len());
@@ -846,12 +864,15 @@ fn save_command(a: &[&str]) -> Res {
             ring.len(),
             ring
         );
+        if let Some(t) = &s.tables {
+            out!("private data tables {}", table_sizes(t));
+        }
         if let Some(l) = &s.lua {
             out!("Lua private data {:?}", l.text());
         }
         out!(
             "core byte {}, bgm index {}, looping se {:?}, looping voices {}, pan {}",
-            s.unknown_6d04,
+            s.sync_messages,
             s.bgm_index,
             s.looping_se,
             s.looping_voices.len(),

@@ -4,6 +4,8 @@ use crate::audio::Audio;
 use crate::gpu::Gpu;
 use crate::keys;
 use crate::pace::Pacer;
+use crate::platform::window_size;
+use crate::ui::overlay::{Frame, Overlay};
 use crate::view::{blit, Letterbox};
 use bsxx_runtime::screens::{Input, KeyCode};
 use bsxx_runtime::session::Session;
@@ -11,7 +13,7 @@ use std::sync::Arc;
 use std::time::Instant;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::keyboard::{KeyCode as K, ModifiersState, PhysicalKey};
 use winit::window::{Fullscreen, Window, WindowId};
@@ -43,6 +45,8 @@ pub struct App {
     mods: ModifiersState,
     /// Left and right mouse buttons held.
     buttons: (bool, bool),
+    /// Where the input method was told the caret is; `None` while it is off.
+    ime: Option<(i32, i32, i32, i32)>,
     /// The last inner size the aspect lock saw or asked for.
     locked: (u32, u32),
     /// Inside the mobile app: the window is the whole screen and belongs to
@@ -53,6 +57,9 @@ pub struct App {
     pub ended: Option<Result<(), String>>,
     /// In the background (mobile): the game waits.
     paused: bool,
+    /// The app's buttons around the picture and its menu, and what their
+    /// places depend on.
+    pub overlay: Option<(Overlay, Frame)>,
 }
 
 impl App {
@@ -69,10 +76,12 @@ impl App {
             cursor: (0.0, 0.0),
             mods: ModifiersState::empty(),
             buttons: (false, false),
+            ime: None,
             locked: size,
             embedded: false,
             ended: None,
             paused: false,
+            overlay: None,
         }
     }
 
@@ -124,11 +133,13 @@ impl App {
     }
 
     fn game_point(&self) -> (i32, i32) {
-        let win = self.window.as_ref().map_or((1, 1), |w| {
-            let s = w.inner_size();
-            (s.width, s.height)
-        });
-        Letterbox::fit(win, self.size)
+        let Some(w) = &self.window else {
+            return (0, 0);
+        };
+        let placed = self.overlay.as_ref();
+        placed
+            .and_then(|(o, _)| o.letterbox(w.scale_factor()))
+            .unwrap_or_else(|| Letterbox::fit(window_size(w), self.size))
             .to_game(self.cursor, self.size)
             .unwrap_or((0, 0))
     }
@@ -165,6 +176,13 @@ impl App {
             .last
             .map_or(0, |t| now.duration_since(t).as_millis() as u64);
         self.last = Some(now);
+        if let Some((o, _)) = &mut self.overlay {
+            o.pass(dt);
+            if o.holds() {
+                self.draw();
+                return;
+            }
+        }
         if let Err(e) = self.session.advance(dt.min(MAX_STEP_MS)) {
             self.end(event_loop, Err(e.to_string()));
             return;
@@ -180,28 +198,64 @@ impl App {
             return;
         }
         self.sync_fullscreen();
+        self.sync_ime();
         self.draw();
+    }
+
+    /// Lets the input method work while the game takes typed text, with its
+    /// candidates at the caret.
+    fn sync_ime(&mut self) {
+        let area = self.session.text_area();
+        if area == self.ime {
+            return;
+        }
+        let Some(w) = &self.window else { return };
+        if area.is_some() != self.ime.is_some() {
+            w.set_ime_allowed(area.is_some());
+        }
+        if let Some((x, y, cw, ch)) = area {
+            let lb = self
+                .overlay
+                .as_ref()
+                .and_then(|(o, _)| o.letterbox(w.scale_factor()))
+                .unwrap_or_else(|| Letterbox::fit(window_size(w), self.size));
+            let (sx, sy) = (lb.w / f64::from(self.size.0), lb.h / f64::from(self.size.1));
+            w.set_ime_cursor_area(
+                winit::dpi::PhysicalPosition::new(
+                    lb.x + f64::from(x) * sx,
+                    lb.y + f64::from(y) * sy,
+                ),
+                winit::dpi::PhysicalSize::new(f64::from(cw) * sx, f64::from(ch) * sy),
+            );
+        }
+        self.ime = area;
     }
 
     fn draw(&mut self) {
         let (Some(window), Some(backend)) = (&self.window, &mut self.backend) else {
             return;
         };
-        let s = window.inner_size();
+        let win = window_size(window);
         let canvas = self.session.snapshot();
+        let size = (canvas.width, canvas.height);
+        let mut lb = Letterbox::fit(win, size);
+        let mut over = None;
+        if let Some((o, frame)) = &mut self.overlay {
+            let scale = window.scale_factor();
+            let look = o.look(&self.session);
+            let new = o.draw(win, scale, *frame, look);
+            lb = o.letterbox(scale).unwrap_or(lb);
+            over = Some((o.pixels(), new));
+        }
         match backend {
             Backend::Gpu(gpu) => {
                 window.pre_present_notify();
-                gpu.draw(
-                    &canvas.rgba,
-                    (canvas.width, canvas.height),
-                    (s.width, s.height),
-                );
+                gpu.draw(&canvas.rgba, size, win, lb, over);
             }
             Backend::Soft(surface) => {
                 let (Some(w), Some(h)) = (
-                    std::num::NonZeroU32::new(s.width),
-                    std::num::NonZeroU32::new(s.height),
+                    std::num::NonZeroU32::new(win.0),
+                    std::num::NonZeroU32::new(win.1),
                 ) else {
                     return;
                 };
@@ -211,16 +265,10 @@ impl App {
                 let Ok(mut buf) = surface.buffer_mut() else {
                     return;
                 };
-                let lb = Letterbox::fit((s.width, s.height), (canvas.width, canvas.height));
-                blit(
-                    &mut buf,
-                    s.width,
-                    s.height,
-                    &canvas.rgba,
-                    canvas.width,
-                    canvas.height,
-                    lb,
-                );
+                blit(&mut buf, win.0, win.1, &canvas.rgba, size.0, size.1, lb);
+                if let Some((px, _)) = over {
+                    crate::view::blend(&mut buf, px);
+                }
                 window.pre_present_notify();
                 let _ = buf.present();
             }
@@ -328,9 +376,16 @@ impl ApplicationHandler for App {
                         self.session.set_buttons(self.buttons.0, self.buttons.1);
                         self.session.input(Input::RightDown(x, y))
                     }
+                    (MouseButton::Middle, ElementState::Pressed) => {
+                        self.session.input(Input::MiddleDown(x, y))
+                    }
                     (MouseButton::Right, ElementState::Released) => {
                         self.buttons.1 = false;
                         self.session.set_buttons(self.buttons.0, self.buttons.1);
+                        self.session.input(Input::RightUp(x, y))
+                    }
+                    (MouseButton::Middle, ElementState::Released) => {
+                        self.session.input(Input::MiddleUp(x, y))
                     }
                     _ => {}
                 }
@@ -345,6 +400,7 @@ impl ApplicationHandler for App {
                         .input(Input::Wheel(if y > 0.0 { 1 } else { -1 }));
                 }
             }
+            WindowEvent::Ime(Ime::Commit(text)) => self.session.text_input(&text),
             WindowEvent::KeyboardInput { event, .. } => {
                 let pressed = event.state == ElementState::Pressed;
                 if let PhysicalKey::Code(K::ControlLeft | K::ControlRight) = event.physical_key {

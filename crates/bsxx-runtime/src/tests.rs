@@ -13,6 +13,7 @@ mod desire;
 mod dress;
 mod gaps;
 mod hide;
+mod lua;
 mod map_phase;
 mod menu;
 mod plain_map;
@@ -148,7 +149,7 @@ impl Asm {
     }
 
     /// Opcode 0x36, which carries its number in the code: a negative number
-    /// ends a replay, a positive one is a string of the constant table.
+    /// ends a replay, any other is a label.
     fn scene_mark(&mut self, v: i32) -> &mut Asm {
         self.code.push(0x36);
         self.code.extend_from_slice(&v.to_le_bytes());
@@ -156,8 +157,8 @@ impl Asm {
     }
 
     fn scene_mark_name(&mut self, name: &str) -> &mut Asm {
-        let i = self.string(name);
-        self.scene_mark(i)
+        let i = self.labels.iter().position(|(n, _)| n == name).unwrap();
+        self.scene_mark(i as i32)
     }
 
     pub(crate) fn build(&self) -> Script {
@@ -656,12 +657,12 @@ fn kind_two_reuse_moves_to_tail_and_kind_three_reloads_in_place() {
 }
 
 #[test]
-fn background_load_snaps_tasks_and_reuses_free_slots() {
+fn deleted_layer_ends_its_tasks_and_leaves_the_list() {
     let mut a = Asm::new();
     a.engine(0x1E, &[S("red"), I(2)]);
     a.engine(0x23, &[I(0), I(0), I(50), I(5), I(5)]);
-    a.engine(0x22, &[I(0), I(-1)]); // delete layer 0: a free slot stays
-    a.engine(0x1E, &[S("green"), I(1)]); // reuses the free slot
+    a.engine(0x22, &[I(0), I(-1)]); // delete layer 0
+    a.engine(0x1E, &[S("green"), I(1)]);
     let mut s = session(&a, white_assets());
     for _ in 0..4 {
         s.frame().unwrap();
@@ -669,6 +670,24 @@ fn background_load_snaps_tasks_and_reuses_free_slots() {
     assert_eq!(s.layers.len(), 1);
     assert_eq!(s.layers.slots[0].name, "green");
     assert!(!s.tasks.running());
+}
+
+#[test]
+fn layers_after_a_deleted_one_move_down() {
+    let mut a = Asm::new();
+    for name in ["red", "green", "white"] {
+        a.engine(0x1E, &[S(name), I(2)]);
+    }
+    a.engine(0x22, &[I(0), I(-1)]);
+    a.engine(0x22, &[I(0), I(0)]); // hides what was layer 1
+    a.engine(0x1E, &[S("red"), I(2)]);
+    let mut s = session(&a, white_assets());
+    for _ in 0..6 {
+        s.frame().unwrap();
+    }
+    let names: Vec<_> = s.layers.slots.iter().map(|x| x.name.as_str()).collect();
+    assert_eq!(names, ["green", "white", "red"]);
+    assert_eq!(s.layers.slots[0].state, crate::layers::State::Hidden);
 }
 
 #[test]
@@ -2831,12 +2850,12 @@ mod saves {
     fn layer_fields_round_trip() {
         let a = script();
         let mut s = running(&a);
-        // A free slot between two used ones, a free one at the end.
+        // A placeholder between two layers, another at the end.
         let p = s.layers.push(9, "x");
-        s.layers.free(p);
+        s.layers.blank(p);
         s.layers.swap(p, 1);
         let q = s.layers.push(0, "");
-        s.layers.free(q);
+        s.layers.blank(q);
         {
             let g = &mut s.layers.slots[2];
             assert_eq!(g.name, "green");
@@ -2984,6 +3003,57 @@ mod saves {
         t.load_common(&back).unwrap();
         assert_eq!(t.vm.globals, s.vm.globals);
         assert_eq!(t.save_common().write(), bytes);
+    }
+
+    /// A `cg.dat` of one CG with one picture list and these names.
+    fn cg_dat(names: &[&str]) -> Vec<u8> {
+        let mut d = vec![0, 0, 0, 0, 1, 1, 0xFF, 0xFF, 1, 0, 1, 0, 0, 0];
+        d.extend((names.len() as u16).to_le_bytes());
+        for n in names {
+            d.extend(n.encode_utf16().chain([0]).flat_map(u16::to_le_bytes));
+        }
+        d
+    }
+
+    #[test]
+    fn seen_pictures_and_scenes_are_kept_in_the_common_file() {
+        let mut a = Asm::new();
+        a.engine(0x1E, &[S("ev1"), I(1)]);
+        a.engine(0x1E, &[S("cut"), I(2)]);
+        a.engine(0x1E, &[S("bu01"), I(3)]);
+        a.engine(0x25, &[S("named")]);
+        a.label("SC2");
+        a.scene_mark_name("SC2");
+        a.message("m");
+        a.quit();
+        let files = || {
+            let mut m = MemAssets::new();
+            let names = ["ev1", "cut:s", "cut", "bu01", "named", "other"];
+            m.files.insert("cg.dat".into(), cg_dat(&names));
+            m.files
+                .insert("scene.dat".into(), b"0,0,SC1,,p,l\n0,1,SC2,,p,l\n".to_vec());
+            m
+        };
+        let mut s = session(&a, files());
+        assert_eq!(s.run_until_blocked(100).unwrap(), Stop::Message);
+        // The tagged entry comes first, so it takes the mark; a character
+        // picture marks nothing.
+        let c = s.save_common();
+        assert_eq!(c.cg_seen, [1, 1, 0, 0, 1, 0]);
+        assert_eq!(c.scene_seen, [0, 1]);
+        // The next run starts from the file.
+        let mut t = session(&a, files());
+        t.load_common(&c).unwrap();
+        assert_eq!(t.options.cg_seen, c.cg_seen);
+        assert_eq!(t.save_common().write(), c.write());
+        // Flags that do not fit the lists are passed over.
+        let mut odd = c.clone();
+        odd.cg_seen = vec![1; 3];
+        odd.scene_seen = vec![1; 3];
+        let mut u = session(&a, files());
+        u.load_common(&odd).unwrap();
+        assert_eq!(u.save_common().cg_seen, [0; 6]);
+        assert_eq!(u.save_common().scene_seen, [0; 2]);
     }
 
     #[test]
@@ -3588,6 +3658,23 @@ radio button = lamp\nauto only = auto\n";
         s
     }
 
+    /// A common file that does not read is copied before it is replaced.
+    #[test]
+    fn unreadable_common_is_kept() {
+        let dir = std::env::temp_dir().join(format!("bsxx-common-bak-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("common.dat"), b"another layout").unwrap();
+        new_session(&dir).write_common().unwrap();
+        let kept = || std::fs::read(dir.join("common.dat.bak")).unwrap();
+        assert_eq!(kept(), b"another layout");
+        assert_ne!(std::fs::read(dir.join("common.dat")).unwrap(), kept());
+        // The file written now reads, so the copy stays the first one.
+        new_session(&dir).write_common().unwrap();
+        assert_eq!(kept(), b"another layout");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn click(s: &mut Session, x: i32, y: i32) {
         s.input(Input::Move(x, y));
         s.input(Input::Down(x, y));
@@ -3631,6 +3718,28 @@ radio button = lamp\nauto only = auto\n";
         assert_eq!(s.screen_names(), ["save"]);
         assert!(s.open_named("open load,3"));
         assert_eq!(s.screen_names(), ["save", "load"]);
+    }
+
+    /// A picture with an `m` beside it is lighter in the thumbnail only.
+    #[test]
+    fn masks_reach_the_thumbnail_only() {
+        let d = dir("mask");
+        let mut m = make_assets();
+        m.add("redm", solid(2, 2, [40, 40, 40, 255]));
+        let cfg = Config {
+            width: 16,
+            height: 12,
+            ..Config::default()
+        };
+        let mut s = Session::new(Vm::new(script().build()).unwrap(), Box::new(m), cfg);
+        s.options.save_dir = Some(d.clone());
+        assert_eq!(s.run_until_blocked(1000).unwrap(), Stop::Message);
+        assert_eq!(s.snapshot().rgba[..4], [255, 0, 0, 255]);
+        s.open_named("open save");
+        click(&mut s, 5, 1);
+        let save = read(&d, "no001").unwrap();
+        assert_eq!(&save.thumbnail[32..36], &[40, 40, 255, 255]);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -3815,7 +3924,10 @@ mod replay {
         a.label("SC2");
         a.message("second");
         a.scene_mark(-1);
-        session(&a, MemAssets::new())
+        let mut m = MemAssets::new();
+        m.files
+            .insert("scene.dat".into(), b"0,0,SC1,,p,l\n0,1,SC2,,p,l\n".to_vec());
+        session(&a, m)
     }
 
     #[test]
@@ -3833,7 +3945,7 @@ mod replay {
         // The mark of the first scene is kept by name, and its end starts
         // the second.
         assert_eq!(s.run_until_blocked(100).unwrap(), Stop::Message);
-        assert_eq!(s.options.scene_seen_names, ["SC1"]);
+        assert_eq!(s.options.scene_seen, [1, 0]);
         assert!(matches!(s.message.as_ref(), Some((_, t)) if t == "second"));
         s.click();
         // The end of the last one gives the screens back (the game has no
@@ -3888,4 +4000,34 @@ fn window_input_advances_a_message_by_enter_or_left_press() {
     s.key_down(KeyCode::Space);
     s.run_until_blocked(10_000).unwrap();
     assert!(s.has_quit());
+}
+
+/// Overlay layers follow the effect switches while the game runs, and the
+/// under hair picture is drawn over its picture.
+#[test]
+fn effect_switches_show_and_hide_overlays() {
+    use crate::screens::config::{FX_ALL, FX_STEAM, FX_UNDER_HAIR};
+    let mut a = Asm::new();
+    a.engine(0x1E, &[S("red"), I(1)]);
+    a.engine(0x1E, &[S("fog"), I(0x10)]);
+    a.engine(0x27, &[I(0), I(0)]);
+    a.message("x");
+    a.quit();
+    let mut m = white_assets();
+    m.add("fog", solid(1, 1, [9, 9, 9, 255]));
+    let mut hair = solid(1, 1, [7, 7, 7, 255]);
+    hair.parts[0].x = 1;
+    m.add("red_hair", hair);
+    m.files.insert(
+        "bsxx.cfg".into(),
+        b"[main window]\nhair suffix = _hair\n".to_vec(),
+    );
+    let mut s = session(&a, m);
+    s.options.effects = FX_ALL | FX_STEAM;
+    s.run_until_blocked(1000).unwrap();
+    let px = |s: &Session, x: usize| s.snapshot().rgba[x * 4];
+    assert_eq!((px(&s, 0), px(&s, 1)), (9, 255));
+    s.options.effects = FX_ALL | FX_UNDER_HAIR;
+    s.frame().unwrap();
+    assert_eq!((px(&s, 0), px(&s, 1)), (255, 7));
 }

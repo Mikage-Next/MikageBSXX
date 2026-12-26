@@ -18,18 +18,23 @@ pub mod clock;
 pub mod compose;
 pub mod dress;
 pub mod effects;
+pub mod expr;
 pub mod kernels;
 pub mod keyframes;
 pub mod layers;
+pub mod lua;
 pub mod movie;
 pub mod names;
+pub mod notice;
 pub mod picture;
 mod regex;
 pub mod saves;
 pub mod screens;
 pub mod session;
+pub mod tint;
 pub mod trace;
 pub mod transition;
+pub mod variants;
 pub mod windows;
 
 #[cfg(test)]

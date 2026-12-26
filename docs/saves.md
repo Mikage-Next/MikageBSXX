@@ -62,14 +62,14 @@ All numbers little endian. Several arrays have no length in the file, so a reade
 | 15 | N x u8 | One byte per select-window type. No length; N = 2 in the files |
 | 16 | u32 | Number of costume tables (one per character), 5 in the files |
 | 17 | per table: u32 n, n x u8 | Per costume table, the "costume seen ever" byte of each element (one element per costume number, element 0 is the all-costumes entry) |
-| 18 | optional | "Common" config tree: u32 node count; per node u32, u32 pair count, pairs of two u32. Never seen in a file. **Unverified** |
+| 18 | optional | The cells of the common data tables (see [builds/engine-2012.md](builds/engine-2012.md#data-tables)): u32 table count; per table u32 columns, u32 rows, then the cells as f64, column by column. The loader stops when a size is not that of the table. Always there in 2012; never seen in a file (Read) |
 | 19 | optional | "Unlock" list: u32 count; per entry u32 length, name bytes, u32 value. Present only when the achievement database loaded (`[main window] achievement db` names a file that loads); otherwise nothing is read or written. One entry per top-level entry of the database, in file order, locked ones too (value 0, unlocked 1). The name is the entry key, the id of `実績解除 IDnn` (`ID01`), not the display name. On load every entry is first locked, then the saved entries apply in order: only value 1 unlocks, unknown ids are skipped, a repeated id is last wins; a name is cut to 0x103 bytes. Read in all builds; never seen in a file |
 | 20 | u32 + bytes | Choice flags, one byte per choice: how many times it was picked, saturating at 255 (script header 0x18) |
 | 21 | u32 + bytes | Read flags, one byte per message (header 0x34); 1 = read |
 | 22 | u32 + i32s | The `@` variables (header 0x1C); `[-1]` in the files |
 | 23 | u32 + bytes | One byte per `cg.dat` entry, first byte of each entry = seen |
 | 24 | u32 + bytes | One byte per `scene.dat` entry, same idea |
-| 25 | u32 + bytes | Lua table text from the game's `StoreCommonData`; 2022 engine only. `{}` in the files |
+| 25 | u32 + bytes | Lua table text from the game's `StoreCommonData`; 2012 and 2022 engines only. `{}` in the files |
 | 26 | f32 | Master volume, 0 to 1 (Read: the reader passes it to the master setter, which clamps it) |
 | 27 | 2 x f32 | BGM volume, attenuated BGM volume |
 | 28 | 2 x f32 | SE volume, BGS volume |
@@ -77,7 +77,7 @@ All numbers little endian. Several arrays have no length in the file, so a reade
 | 30 | i32 | Voice manager field, -1 in the files, not known |
 | 31 | M x (4 bytes, f32, f32) | Per character voice map: key is two UTF-16 characters (`01` to `05`, the value of a `voiceNN` key of `[config screen]`), then the character's voice volume and its background voice volume. No count; M = 5 in the files, in key order |
 | 32 | 2 x f32 | Voice manager fields, 1.0 and 1.0, not known |
-| 33 | W x u8 | One byte per registered window (the visible flag). W = 3 in the files |
+| 33 | W x u8 | One byte per registered window: its hold switch, 1 at first (Read; see [runtime.md](runtime.md#windows-and-text)). W = 3 in the files |
 | 34 | u32 E, E x (u32 s, s x 12 bytes) | Museum lists. E = 10, all empty in the files. Item: three u32 (page and position of a scene in the scene list, and a third word, 0 for a plain add; it is added to the scene's first label number when the scene is played, so it is a start offset). The scene playlists are kept here: the overlay has ten page buttons and each is one list of its own, with no size limit (Read) |
 | 35 | u32 N, then bytes | Flag table: the scene chart of 館. N is the number of blocks of the chart (0 in the files of games without one). Then per page one byte per block and one per line, holding the seen bit (Read in the engine; the crate keeps the bytes raw) |
 
@@ -163,11 +163,11 @@ Sizes (Files): 54772 bytes for slot 1 and slot 2 (one background object), 55603 
 | 3 | SZ - 0x250 | Thumbnail: 32-bit pixels, width x height x 4 bytes. Files: 49152 bytes in all four files, which is 128 x 96 x 4: the config has `thumbnail ratio = .125` and a 1024 x 768 screen, and the size is the floor of each side times the ratio. Pixel order not checked (bottom-up BGRA is likely) |
 | 4 | 0x250 | Info record, below |
 | 5 | | System state, below |
-| 6 | u8 | Small counter, not known |
+| 6 | u8 | Messages still to come in the group that the command `sync` started (Read) |
 | 7 | i32 | Current BGM string index, -1 for none (see [sound.md](sound.md)) |
 | 8 | u32 n + n x u32 | Looping effects (string indices) |
 | 9 | u32 n + n x (4 bytes, u32) | Looping voices: character prefix, string index |
-| 10 | u32 n + n x (4 bytes, u32) | Pan settings per voice, applied on load unless the config turns pan off. Value type not known |
+| 10 | u32 n + n x (4 bytes, u32) | Pan settings: the prefix of a voice name (its first two characters) and a float, -1 left or 1 right, applied on load unless the config turns pan off (Read) |
 | 11 | | Object (layer) manager: 17 colour adjustment bytes, then the layers up to the end mark 0xFF. See below. Files |
 | 12 | | Windows: a u32 state per window; the extra window's record has two forms. 3 windows, all 0 in the files. Files (the extra window and the custom window with its Lua call are Read). **Gauge form** (2014 and 2016 builds, `hkg3.exe` and `cs.exe`): one row per gauge row of the extra window (`desire` in `bsxx.cfg`); the state word, then a start and a target u32 per row (i32 values, start -1 = never set). With no rows the window writes nothing, not even its state word. **Level form** (2018 and later builds): the state word and one u32, a strip level. Always 8 bytes. `kk.exe` and `mk4.exe` have no extra window |
 | 13 | | Flag table: the current page and the current block id (two u32), then a u32 count and bytes laid out as in common item 35 but holding the current bit. All 0 in the files. Read in the engine; Files |
@@ -188,7 +188,7 @@ The first 17 bytes are the colour adjustment of the manager (Read for the meanin
 | 9 to 12 | Background colour operator, u32, same codes (0x2A, `*`, in no001 and no002; 0 in no003) |
 | 13 to 16 | Background colour, u32 0xAARRGGBB (0x267E8080 in no001 and no002, the value of `bg01001ab = *0x267e8080` in the config; 0 in no003) |
 
-The script colour is used when its operator is not 0, otherwise the background colour (Read). The background colour is set from the config for each background picture.
+The script colour is used when its operator is not 0, otherwise the background colour (Read). The background colour is set from the config for each background picture, also for the one the file names, so the stored one has no effect at a load (Read).
 
 Then the nodes. Each node is:
 
@@ -254,13 +254,13 @@ The writer takes the date and time from the C library's local time of the 64-bit
 System state (item 5), in order:
 
 1. The play-time block, 9 u32, in every generation (Read in the 2014 to 2020 programs). Two of them are elapsed milliseconds that the loader re-bases; the rest are counters, meaning not known.
-2. u32 UI mode. The loader treats 3 as select, 7 as map screen, 9 as custom map, 10 as custom state, any other as normal. Files: 1 in every real slot (normal play). The runtime keeps the mode of a loaded file, stores 9 while the custom map phase runs, 7 while the plain map phase runs, and 1 after a slot of either mode; a load of mode 9 or 7 goes back into that phase (see [runtime.md](runtime.md#map-phase) and [plain map phase](runtime.md#plain-map-phase)).
-3. u32 length, then that many UTF-16 units: a text not known (perhaps a chapter name).
-4. u8, initial value 1.
+2. u32 UI mode. The loader treats 3 as select, 7 as map screen, 9 as custom map, 10 as custom state, any other as normal. Files: 1 in every real slot (normal play). The runtime keeps the mode of a loaded file, stores 9 while the custom map phase runs, 7 while the plain map phase runs, 10 while a custom state is open, and 1 after a slot of these modes; a load of mode 9 or 7 goes back into that phase (see [runtime.md](runtime.md#map-phase) and [plain map phase](runtime.md#plain-map-phase)).
+3. u32 length, then that many UTF-16 units: the name of the custom state (`state <name>`) that is open. With UI mode 10 the loader opens it again (Read in the 2012 program).
+4. u8, initial value 1: the button shortcut switch of the scripts (`SetSysButtonShortcut`; Read in the 2012 program).
 5. Three u32 counters (reset on a new game), then the costume tables as in common item 16 and 17, but with the "dress stage" byte (the third byte of each element). The third counter (+0x884) is the global dress stage: 0 = off, 1..7 = stage 0..6 for everybody. In a costume table each element is 3 bytes in memory: seen ever (saved in common.dat), a "base body" flag set from the config (not saved), and the dress stage 0..6 chosen for this playthrough (saved in the slot). In element 0 the stage byte is 0 = off, k = stage k-1 for all costumes of that character. See [runtime.md](runtime.md#dress-screen).
-6. Optional config tree block, same layout flag and same unverified layout as common item 18.
+6. Optional: the cells of the private data tables, as common item 18.
 7. Script VM state, below.
-8. 2022 engine only: Lua table text from `StorePrivateData`.
+8. 2012 and 2022 engines only: Lua table text from `StorePrivateData`.
 
 VM state, with the `bsxx-vm` names:
 
@@ -282,7 +282,7 @@ Counts are checked against the script on load. The `@` variables, choice flags a
 
 The runtime keeps its layers as a list in which a deleted layer leaves an empty slot, so layer numbers stay put. A save writes each used slot as one node: its kind, visibility (0 shown, 0xFF hidden, 0xFE picture not loaded), name, `x` and `y` (also as `x2` and `y2`), the draw offset, the frame (`src_top` is cell height times frame), alpha, scale and blend mode, with the cell size of its picture. A node of kind 2 gets the animation part with the values of the real files (stop frame 0x7FFFFFFF, stop state 0xFFFFFFFF). Empty slots at the end are dropped; an empty slot before a used one is written as a hidden `reserved` node, the padding the engine writes itself. Screen-effect layers are not written.
 
-A load puts the nodes in the list in order, so the positions are the node numbers. A `reserved` node becomes an empty slot. The rest load their picture by name and then take position, draw offset, frame, alpha, scale, rotation, blend mode and visibility from the node. The 17 colour adjustment bytes are kept and written back; the runtime does not tint with them. When a loaded slot is saved again, the nodes it came from keep every field the runtime has no state for (cell size, the two unknown fields, the alpha padding bytes), so an unchanged slot gives the same bytes. The background colour of a new save comes from `[bu color adjustment]` of the game's config, by the name of the first layer. The values of the info record that stand for the day and the time of day are kept from the loaded file; for a new save the variables of register ids 0 and 1 are written (Read).
+A load puts the nodes in the list in order, so the positions are the node numbers. A `reserved` node becomes an empty slot. The rest load their picture by name and then take position, draw offset, frame, alpha, scale, rotation, blend mode and visibility from the node. The 17 colour adjustment bytes set the tint of the character pictures (see [runtime.md](runtime.md#drawing)). When a loaded slot is saved again, the nodes it came from keep every field the runtime has no state for (cell size, the two unknown fields, the alpha padding bytes), so an unchanged slot gives the same bytes. The values of the info record that stand for the day and the time of day are kept from the loaded file; for a new save the variables of register ids 0 and 1 are written (Read).
 
 ## How the runtime maps the dress state
 
@@ -290,27 +290,38 @@ The costume tables of common item 17 and slot item 5 are the dress state of [run
 
 ## Generations
 
-| | 2014-18 | 2020 | 2022+ |
-| --- | --- | --- | --- |
-| Seen | 放課後3 | 支配の教壇II (program only, no file) | 侵蝕, キョウセイ支配 |
-| Lua blocks (common 25, slot item 5.8) | no | no | yes |
-| Play-time block in slots | yes | yes | yes |
-| Label in the VM state | no | yes | yes |
+| | 2012 | 2014-18 | 2020 | 2022+ |
+| --- | --- | --- | --- | --- |
+| Seen | 特別授業3SLG (program only, no file) | 放課後3 | 支配の教壇II (program only, no file) | 侵蝕, キョウセイ支配 |
+| Lua blocks (common 25, slot item 5.8) | yes | no | no | yes |
+| Play-time block in slots | 6 u32 | 9 u32 | 9 u32 | 9 u32 |
+| Label in the VM state | no | no | yes | yes |
 
-The play-time block (every generation) and the label field (from 2020) of the 2014 to 2020 builds are Read (2014-20 programs) from the save writers of the old programs; no 2014 to 2020 slot file has been seen. See [builds/engine-2014-20.md](builds/engine-2014-20.md).
+### 2012
 
-`common.dat` has no Lua and no label field, so the layout detection cannot tell 2014-18 from 2020 and reports the older name. In the older engines the two optional tree blocks are guarded by flags in the system object; they are off in the files. (Files for 放課後3; Read for the 2014 to 2020 programs.) The window, object and museum internals of the older builds were not compared with the 2022 build.
+Where the files of `tjslg.exe` differ (Read; no original file has been seen):
+
+- `common.dat` items 12 to 14 are ten single bytes: blink, parts animation, cut-in animation, cut-in, auto mode, steam, the master switch of the effects, cease skip, skip unread and the voice mode. Item 15 always has 2 bytes. Item 31 has one entry per `voiceNN` key of `[config screen]`. In item 33 the custom information windows follow the three of the engine; their byte is the hold switch, 1 at first. The file ends after item 34.
+- The info record of a slot has 0x248 bytes: there is no flag word and no label, and the text is at 0x048.
+- The system state starts with 6 u32 instead of 9, then the UI mode, the three counters and the 17 bytes of the colour adjustment, which are not in the layer part then. The text, the byte and the costume tables follow.
+- A slot ends after the states of the windows, the custom ones last. The program lets each custom window add data of its own through `store_data`; the scripts of the game have none.
+
+New files of such a game are written in this layout.
+
+The play-time block (from 2014) and the label field (from 2020) of the 2014 to 2020 builds are Read (2014-20 programs) from the save writers of the old programs; no 2014 to 2020 slot file has been seen. See [builds/engine-2014-20.md](builds/engine-2014-20.md).
+
+`common.dat` has no Lua and no label field, so the layout detection cannot tell 2014-18 from 2020 and reports the older name. In the older engines the two optional table blocks are guarded by flags in the system object; they are off in the files. (Files for 放課後3; Read for the 2014 to 2020 programs.) The window, object and museum internals of the older builds were not compared with the 2022 build.
 
 ## Not known
 
 - The meaning of most scalar fields in `common.dat` (items 4 to 6, 8, 9, 11, 13, 14, 30, 32, the second float of the voice map).
-- The lists other than the playlists (no sample file has an item), the optional tree and unlock blocks.
-- The thumbnail pixel order, the pan value, the play-time counters, the two unknown object fields (+0x94, +0x98), the meaning of the first word of a choice record, the on-disk form of a button object node (kind 0xA0; the runtime writes it like the other picture nodes) and the slot 0 the game writes on entering the map (no real file exists; the runtime's is made as a normal slot with UI mode 9), the window state values (all 0 in the files) and a non-empty slot flag table.
+- The lists other than the playlists (no sample file has an item), the optional unlock block.
+- The thumbnail pixel order, the play-time counters, the two unknown object fields (+0x94, +0x98), the meaning of the first word of a choice record, the on-disk form of a button object node (kind 0xA0; the runtime writes it like the other picture nodes) and the slot 0 the game writes on entering the map (no real file exists; the runtime's is made as a normal slot with UI mode 9), the window state values (all 0 in the files) and a non-empty slot flag table.
 - What the Lua code stores in its tables; it lives in the game's embedded archive and was not read.
 
 ## bsxx.ini
 
-The game folder ships a `bsxx.ini`, and the game loads it from the data folder at start-up. (Read) It is binary, not text. In 侵蝕 it holds four zero-terminated UTF-16 strings, then four bytes, then two u16:
+The game folder ships a `bsxx.ini` (on a disc `startup.exe` writes it at the first start), and the game loads it from the data folder at start-up. (Read) It is binary, not text. In 侵蝕 it holds four zero-terminated UTF-16 strings, then four bytes, then two u16:
 
 1. The game id with the brand, such as `SNSK@BISHOP`.
 2. The registry title, such as `侵蝕　DL版`.
@@ -319,7 +330,7 @@ The game folder ships a `bsxx.ini`, and the game loads it from the data folder a
 
 ## Data store files
 
-`save\buex_ds00.dat` to `buex_ds35.dat`: one file for each cell of the data store grid in the museum's bu mode (36 cells, the number of `thumb_pos` entries in `museum_buex_layout`). A cell is empty when its file is missing or does not read. There is no hash and no length field. (Read from the code; no real file has been seen, so the thumbnail size and the meaning of most words are not checked on files.)
+`save\buex_ds00.dat` to `buex_ds35.dat`: one file for each cell of the data store grid in the museum's bu mode (36 cells, the number of `thumb_pos` entries in `museum_buex_layout`). A cell is empty when its file is missing or does not read. There is no hash and no length field. (Read from the code and checked on a file the original wrote: a 128 x 96 thumbnail.)
 
 The file is the editor's state in a fixed order, and `bsxx_format::budata` reads and writes it byte for byte:
 
@@ -327,11 +338,11 @@ The file is the editor's state in a fixed order, and `bsxx_format::budata` reads
 | --- | --- |
 | thumbnail | width x height x 4 bytes, the same size as a slot thumbnail (Read: the editor and the slot thumbnail buffer both take the size from the same two game-state fields) |
 | backdrop | 4 bytes: a flag (1 for a gallery CG), then page, index and variant; for a plain picture the page and the place in the page (Read: the flag picks the CG manager or a plain picture; a plain picture is number page times the thumbnails of a page plus place, in a list of names kept by the game state, the same list that `random bg` draws from) |
-| `--order--` | `u32 n`, then n character entries: 3 words, `u32 m`, m words (the switches of the character; the editor checks there are at least six) |
-| `--mesgwnd--` | one word, then two text records |
-| `--freemsg--` | `u32 n`, then n free messages: 2 words, 16 bytes, 2 words, a text record |
-| `--buinfo--` | the option word of the system object, the three dress counters, `u32 g`, then g tables of `u32 n` and n stage bytes (the same form as the dress part of a slot) |
+| `--order--` | `u32 n`, then n character entries from the front one: 3 words (character number from 1, flags with 2 = hidden, position as a float from -1 to 1), `u32 m` = 6, then the selected entry of the switch rows pose, view, stage, outfit, underwear and face |
+| `--mesgwnd--` | the window text size (-1, 0, 1), then the name and the body text records |
+| `--freemsg--` | `u32 n`, then n free messages: balloon (0 none, 1 rectangle, 2 ellipse), size (-1, 0, 1), the box (x, y, width, height), text colour, edge colour (0xAARRGGBB), a text record. Messages without text are left out |
+| `--buinfo--` | the effect option word, view position (float), view preset, global dress stage, `u32 g`, then g tables of `u32 n` and n stage bytes (the same form as the dress part of a slot) |
 
-The section names are plain ASCII with no terminator. A text record is seven words, then `u32 n` and n strings, each a `u32` length in UTF-16 units and the units. The file ends with the last table.
+The section names are plain ASCII with no terminator. A text record is seven words (cell width, line height, x, y, cursor column, cursor row, 1 for vertical writing), then `u32 n` and n lines, each a `u32` length in UTF-16 units and the units. The file ends with the last table.
 
-What the runtime does with it: the room writes the thumbnail of the stage, the backdrop bytes, one character entry for each of the five characters with the head words (character number, shown flag, 0; see [open guesses](guesses.md)) and six zero switches, empty message parts, a zero option word, and the live dress counters and stage bytes. Loading a slot takes the backdrop, the shown flags and the dress state back. The message parts are not modelled, so a file from the game keeps its message text only as far as the reader holds it.
+Loading a slot takes everything back: backdrop, order, positions, switches, texts, effect options, view and dress stages.

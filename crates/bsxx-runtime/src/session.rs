@@ -4,21 +4,29 @@
 use crate::actions::{projectile_end, Motion, Named, PartsAnim, PartsCommand, Task, Tasks};
 use crate::bustup::{Blink, CrtRand};
 use crate::clock::{Rng, SplitMix64};
-use crate::compose::{compose_slots, compose_slots_where, Canvas};
+use crate::compose::{compose_slots_where, Canvas};
 use crate::layers::{is_effect_kind, Layers, Slot, State};
 use crate::picture::{load_picture, Assets, Picture};
+use crate::screens::config::FX_UNDER_HAIR;
+use crate::screens::LuaPart;
 use crate::screens::{DrawCtx, Input, Screen, ScreenCtx, ScreenResult, ScreenStep};
 use crate::trace::{trace_args, trace_call};
 use crate::transition;
+use crate::variants::{is_parts, kind_shown, Variants, FX_MASKS};
 use crate::windows::{DrawState, Windows};
+use bsxx_format::cgdat::CgDat;
+use bsxx_format::datadb::DataDb;
+use bsxx_format::scenedat::SceneDat;
 use bsxx_trace::{Arg, Call};
 use bsxx_vm::{opcodes, Choice, Error, Fetched, Vm};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 mod dress;
+pub(crate) use dress::{first_part, TallCfg};
 mod gaps;
 mod hide;
+mod lua;
 mod map;
 mod menu;
 // Mikage (GPL-3.0-or-later): helpers for the app's button bar.
@@ -26,10 +34,11 @@ mod mikage;
 mod plainmap;
 mod pointer;
 mod skip;
+mod textinput;
 pub use dress::KEY_F7;
 pub use map::{UI_MODE_CUSTOM_MAP, UI_MODE_NORMAL};
 pub use mikage::HostCommand;
-pub use plainmap::UI_MODE_PLAIN_MAP;
+pub use plainmap::{UI_MODE_PLAIN_MAP, UI_MODE_STATE};
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -56,7 +65,7 @@ pub struct Config {
     /// the game; the player can switch it).
     pub hair: bool,
     /// Text added to a body name to get its hair picture. Comes from
-    /// bsxx.cfg ([main window] `hair suffix`); not read yet.
+    /// bsxx.cfg ([main window] `hair suffix`).
     pub hair_suffix: String,
     /// Frames in the eye strip of a face. Comes from bsxx.cfg ([bustup
     /// setting] `eye pattern`, read when the session starts; 6 when the key is
@@ -141,6 +150,9 @@ pub struct Options {
     pub actor_voice_on: [bool; 6],
     pub actor_voice: [f32; 6],
     pub actor_bgv: [f32; 6],
+    /// The hold switch of each window (message, game, information, extra):
+    /// off lets the window hide by itself. Read: on when a window is made.
+    pub hold: [bool; 4],
     /// Named on/off options (a screen picks its own names).
     pub flags: BTreeMap<String, bool>,
     /// Folder of the save files (`common.dat`, `no000`...). Saving and
@@ -150,16 +162,12 @@ pub struct Options {
     pub save_time: Option<i64>,
     /// Seconds east of UTC for the date and time of a save; the system's local time zone when `None`.
     pub utc_offset: Option<i32>,
-    /// The CG seen flags of the common file, one byte per name of
-    /// `cg.dat`, as the session has them when a screen is asked to open
-    /// (the museum reads them). Filled by the session.
+    /// The CG seen flags, one byte per name of `cg.dat`: read from the
+    /// common file, set as the game loads pictures and written back. The
+    /// museum shows what they unlock.
     pub cg_seen: Vec<u8>,
-    /// Names the script marked as seen (opcode 0x25) in this run.
-    pub cg_seen_names: Vec<String>,
-    /// The scene seen flags of the common file (one byte per line of
-    /// `scene.dat`) and the scenes the script marked in this run.
+    /// The scene seen flags, one byte per line of `scene.dat`.
     pub scene_seen: Vec<u8>,
-    pub scene_seen_names: Vec<String>,
     /// What the museum remembers between visits.
     pub museum: crate::screens::museum::MuseumMemory,
     /// The costume tables and the dress stage (kept in saves; the dress
@@ -197,14 +205,13 @@ impl Options {
             actor_voice_on: [true; 6],
             actor_voice: [1.0; 6],
             actor_bgv: [1.0; 6],
+            hold: [true; 4],
             flags: BTreeMap::new(),
             save_dir: None,
             save_time: None,
             utc_offset: None,
             cg_seen: Vec::new(),
-            cg_seen_names: Vec::new(),
             scene_seen: Vec::new(),
-            scene_seen_names: Vec::new(),
             museum: Default::default(),
             dress: crate::dress::DressState::default(),
             movie_ms: 0,
@@ -356,6 +363,20 @@ impl Flash {
     }
 }
 
+/// The lists the seen flags belong to; `None` when the game has no usable
+/// file.
+pub(crate) struct SeenLists {
+    cg: Option<CgDat>,
+    scenes: Option<SceneDat>,
+}
+
+/// Whether loading a picture of this layer kind marks it as seen (Read:
+/// backgrounds and the overlay kinds; not character pictures, centred
+/// pictures or buttons).
+fn marks_cg(kind: u32) -> bool {
+    matches!(kind, 1 | 2 | 0xB | 0xF..=0x12 | 0x81 | 0x91)
+}
+
 pub struct Session {
     pub vm: Vm,
     pub layers: Layers,
@@ -390,6 +411,8 @@ pub struct Session {
     /// Ids of the slots of the last commit (drawn ones and screen effects);
     /// they are the ones an animation shows.
     committed_ids: BTreeSet<u64>,
+    /// The effect switches the scene was last drawn with.
+    shown_effects: u32,
     /// An animation changed a committed slot since the last commit: the
     /// screen is composed from the live layer list, not the snapshot.
     live: bool,
@@ -405,12 +428,22 @@ pub struct Session {
     /// The picture names `random bg` picks from (see `session/gaps.rs`);
     /// made on first use.
     bg_list: Option<Vec<String>>,
+    /// `cg.dat` and `scene.dat`, read once, for marking what was seen.
+    seen_lists: Option<Rc<SeenLists>>,
     /// Skip and auto as `store flags` left them.
     flags_stored: (bool, bool),
+    /// The `sync` group: how many messages it has and how many are still
+    /// to come after the next one. 0 and 0 without one.
+    pub(crate) sync: (u8, i32),
+    /// The voice pan of `pan`: the characters' two digits, and -1 for left
+    /// or 1 for right.
+    pub(crate) pans: Vec<([u16; 2], f32)>,
     /// The achievements unlocked by `実績解除`, in order.
     achievements: Vec<String>,
     /// The ids of the achievement database's entries in file order.
     achievement_order: Option<Vec<String>>,
+    /// The game's data tables (2012 engine); empty without them.
+    pub(crate) db: DataDb,
     auto_deadline: Option<u64>,
     /// How long the current message waits in auto mode, in ms.
     auto_wait: u64,
@@ -419,6 +452,8 @@ pub struct Session {
     sound: Option<SoundSide>,
     /// The game's `bsxx.cfg`, when it has one.
     game_cfg: Option<bsxx_format::cfg::Config>,
+    /// The notice windows, when the game has them.
+    notices: Option<crate::notice::Notices>,
     /// Open screens, the top one last.
     screens: Vec<Box<dyn Screen>>,
     /// A scene replay of the museum that is running.
@@ -443,9 +478,13 @@ pub struct Session {
     /// The camera positions of `[main window] camera pos db` by picture
     /// name; the view's look-at mode reads it (empty without the key).
     camera_db: BTreeMap<String, (i32, i32)>,
+    /// The colour adjustment of the character pictures.
+    pub(crate) colour: crate::tint::ColourState,
     /// The movie that plays, and what opens one (see `session/gaps.rs`).
     pub(crate) movie: Option<crate::movie::Playing>,
     pub(crate) movie_loader: Option<crate::movie::MovieLoader>,
+    /// The Lua scripts of the 2012 engine.
+    lua: lua::LuaSide,
 }
 
 /// A scene replay: the script runs from the label of a scene while the
@@ -523,6 +562,7 @@ impl Session {
             display: Canvas::new(config.width, config.height),
             committed: Vec::new(),
             committed_ids: BTreeSet::new(),
+            shown_effects: 0,
             live: false,
             aux: None,
             flash: None,
@@ -532,9 +572,14 @@ impl Session {
             choices: Vec::new(),
             crt: CrtRand::default(),
             bg_list: None,
+            seen_lists: None,
             flags_stored: (false, false),
+            sync: (0, 0),
+            pans: Vec::new(),
             achievements: Vec::new(),
+            notices: None,
             achievement_order: None,
+            db: DataDb::default(),
             auto_deadline: None,
             auto_wait: 0,
             calls: Vec::new(),
@@ -553,36 +598,33 @@ impl Session {
             ui_hidden: false,
             chart: None,
             camera_db: BTreeMap::new(),
+            colour: Default::default(),
             movie: None,
             movie_loader: crate::movie::default_loader(),
+            lua: Default::default(),
             config,
         };
         s.chart = s.load_chart();
         s.camera_db = s.load_camera_db();
         let ini = s.assets.file("bsxx.ini");
         s.options.hero = crate::names::HeroNames::from_ini(ini.as_deref());
-        s.options.dress = crate::dress::DressState::from_cfg(s.game_cfg.as_ref());
-        if let Some(v) = s
-            .game_cfg
-            .as_ref()
-            .and_then(|c| c.section("bustup setting"))
-            .and_then(|b| b.int("eye pattern"))
-            .filter(|&v| v > 0)
-        {
-            // Read: the engine takes the number as it is.
-            s.config.eye_frames = v.min(u32::MAX as i64) as u32;
+        if ini.is_none() {
+            // A disc: the launcher would write the file with these names.
+            if let Some((given, family)) = s
+                .assets
+                .file("startup.exe")
+                .and_then(|d| bsxx_format::ini::launcher_names(&d))
+            {
+                s.options.hero.given = given;
+                s.options.hero.family = family;
+            }
         }
-        if let Some(v) = s
-            .game_cfg
-            .as_ref()
-            .and_then(|c| c.section("bustup setting"))
-            .and_then(|b| b.int("max strip"))
-        {
-            // 0 means 6, above 9 is 9.
-            s.config.outfit_stages = match v {
-                0 => 6,
-                v => v.clamp(1, 9) as u32,
-            };
+        s.options.dress = crate::dress::DressState::from_cfg(s.game_cfg.as_ref());
+        let (eyes, stages) = crate::bustup::cfg_counts(s.game_cfg.as_ref());
+        s.config.eye_frames = eyes.unwrap_or(s.config.eye_frames);
+        s.config.outfit_stages = stages.unwrap_or(s.config.outfit_stages);
+        if s.game_cfg.is_some() {
+            s.config.hair_suffix = crate::bustup::hair_suffix(s.game_cfg.as_ref());
         }
         if let Some(c) = &s.game_cfg {
             crate::screens::config::default_volumes(&mut s.options, c);
@@ -597,6 +639,12 @@ impl Session {
             s.report(n);
         }
         s.load_achievement_ids();
+        s.load_data_db();
+        s.notices = s
+            .game_cfg
+            .as_ref()
+            .and_then(|c| crate::notice::Notices::load(c, s.assets.as_mut(), s.config.width));
+        s.start_lua();
         s
     }
 
@@ -605,6 +653,7 @@ impl Session {
     pub(crate) fn clear_scene(&mut self) {
         self.tasks.clear();
         self.layers.clear();
+        self.colour = Default::default();
         self.wait = Wait::None;
         self.message = None;
         self.transition = None;
@@ -614,6 +663,7 @@ impl Session {
         self.map = None;
         self.pmap = None;
         self.buttons.clear();
+        self.lua.held = false;
         if let Some(ui) = &mut self.ui {
             ui.clear_message();
             ui.clear_select();
@@ -838,7 +888,7 @@ impl Session {
     /// transition), without a flash.
     fn current_display(&self) -> Canvas {
         match &self.transition {
-            None if self.live => self.compose_committed(Some(&self.display)),
+            None if self.live && !self.lua.held => self.compose_committed(Some(&self.display)),
             None => self.display.clone(),
             Some(t) => t.out.clone(),
         }
@@ -851,6 +901,16 @@ impl Session {
         if let Some(c) = self.movie_canvas() {
             return c;
         }
+        let mut c = self.shown();
+        // The notice windows go on last, over a flash too (Read).
+        if let Some(n) = &self.notices {
+            n.draw(&mut c);
+        }
+        c
+    }
+
+    /// The scene, the windows and the screens, or the colour of a flash.
+    fn shown(&self) -> Canvas {
         if let Some(f) = &self.flash {
             if (self.now_ms.saturating_sub(f.start_ms)) % 100 < 50 {
                 let mut c = Canvas::new(self.config.width, self.config.height);
@@ -871,13 +931,16 @@ impl Session {
     /// hides them while one character is selected).
     fn scene_without_bustups(&self) -> Canvas {
         let (w, h) = (self.config.width, self.config.height);
+        let fx = self.options.effects;
         let shown = Some(&self.display);
         if self.live {
-            compose_slots_where(&self.layers.slots, w, h, self.view.cur, shown, |s| {
-                s.kind != 3 && self.committed_ids.contains(&s.id)
+            compose_slots_where(&self.layers.slots, w, h, self.view.cur, shown, fx, |s| {
+                s.kind != 3 && self.committed_ids.contains(&s.id) && self.shows(s)
             })
         } else {
-            compose_slots_where(&self.committed, w, h, self.view.cur, shown, |s| s.kind != 3)
+            compose_slots_where(&self.committed, w, h, self.view.cur, shown, fx, |s| {
+                s.kind != 3 && self.shows(s)
+            })
         }
     }
 
@@ -891,18 +954,26 @@ impl Session {
         if self.pmap.is_some() {
             c = self.pmap_canvas(c);
         }
+        if !windows_hidden {
+            if let Some(p) = self.lua.windows.picture() {
+                c = p;
+            }
+        }
         if let Some(ui) = self.ui.as_ref().filter(|_| !windows_hidden) {
             let revealing = self.ui_revealing();
             let frames = self.menu_frames();
             let (day, time) = self.info_values();
+            let counters = self.counter_values();
             let st = DrawState {
                 now_ms: self.now_ms,
                 waiting_click: self.wait == Wait::Message && !revealing,
                 selecting: self.wait == Wait::Select,
                 auto: self.auto,
-                shown: self.windows,
+                shown: std::array::from_fn(|w| self.window_seen(w)),
                 buttons: &frames,
                 lamps: self.menu_lamps(),
+                hold: self.options.hold,
+                counters: &counters,
                 day,
                 time,
                 window_color: self.options.window_color,
@@ -941,16 +1012,20 @@ impl Session {
         let scene = if screen.name() == "backlog" {
             self.snapshot_scene()
         } else {
-            self.snapshot()
+            self.movie_canvas().unwrap_or_else(|| self.shown())
         };
         screen.opened(&scene);
+        if self.has_masks() && self.movie_canvas().is_none() {
+            screen.thumbnail_from(&self.thumbnail_scene());
+        }
         self.screens.push(screen);
     }
 
     /// Opens the screen of a named command (`open load`) if the engine has
     /// one; returns whether it did.
     pub fn open_named(&mut self, cmd: &str) -> bool {
-        self.sync_museum_flags();
+        self.seen_lists();
+        self.lua_scene();
         self.options.dress.live = self
             .layers
             .slots
@@ -964,6 +1039,7 @@ impl Session {
             let r = crate::screens::open_for(cmd, &mut ctx);
             (r, ctx.take_notes())
         };
+        self.apply_lua_requests();
         for n in notes {
             self.report(n);
         }
@@ -998,6 +1074,13 @@ impl Session {
             &mut self.vm,
         );
         ctx.slots = slots;
+        ctx.lua = self.lua.host.as_mut().map(|host| LuaPart {
+            host,
+            db: &mut self.db,
+            unlocked: &self.achievements,
+            pointer: self.lua.pointer.unwrap_or((-1, -1)),
+            mouse_down: self.lua.mouse_down,
+        });
         ctx
     }
 
@@ -1021,6 +1104,7 @@ impl Session {
     /// up and PageUp: while a message or a choice waits they open the
     /// backlog (Read).
     pub fn input(&mut self, ev: Input) {
+        self.lua_input(ev);
         // Escape never reaches a screen: the window procedure turns it into
         // a close request, which asks "quit?" over whatever is shown (Read).
         // A box that is already open answers it as No.
@@ -1090,13 +1174,6 @@ impl Session {
             }
             return;
         }
-        // The museum reads the seen flags of the common file when a click
-        // may open the gallery or a picture.
-        if matches!(ev, Input::Down(..))
-            && self.screens.last().is_some_and(|s| s.name() == "museum")
-        {
-            self.sync_museum_flags();
-        }
         if let Some(step) = self.with_top(|sc, ctx| {
             sc.input(ctx, ev);
             ScreenStep::Continue
@@ -1106,12 +1183,47 @@ impl Session {
         self.dress_after();
     }
 
-    /// Hands the CG and scene seen flags of the common file to the options,
-    /// where the museum reads them.
-    fn sync_museum_flags(&mut self) {
-        let c = self.save_common();
-        self.options.cg_seen = c.cg_seen;
-        self.options.scene_seen = c.scene_seen;
+    /// The CG and scene lists, read on first use; the seen flags get one
+    /// byte per entry.
+    pub(crate) fn seen_lists(&mut self) -> Rc<SeenLists> {
+        if let Some(l) = &self.seen_lists {
+            return l.clone();
+        }
+        let cg = self.assets.file("cg.dat");
+        let scenes = self.assets.file("scene.dat");
+        let l = Rc::new(SeenLists {
+            cg: cg.and_then(|b| CgDat::parse(&b).ok()),
+            scenes: scenes.and_then(|b| SceneDat::parse(&b).ok()),
+        });
+        if let Some(d) = &l.cg {
+            self.options.cg_seen.resize(d.names.len(), 0);
+        }
+        if let Some(d) = &l.scenes {
+            self.options.scene_seen.resize(d.scenes.len(), 0);
+        }
+        self.seen_lists = Some(l.clone());
+        l
+    }
+
+    /// Marks a picture as seen in the CG list. Read: the engine does it for
+    /// every picture it loads into a layer (see [`marks_cg`]), besides
+    /// opcode 0x25.
+    fn mark_cg(&mut self, name: &str) {
+        let lists = self.seen_lists();
+        if let Some(i) = lists.cg.as_ref().and_then(|d| d.name_index(name)) {
+            self.options.cg_seen[i] = 1;
+        }
+    }
+
+    /// Marks every scene of this name as seen (Read).
+    fn mark_scene(&mut self, name: &str) {
+        let lists = self.seen_lists();
+        let Some(d) = &lists.scenes else { return };
+        for (s, seen) in d.scenes.iter().zip(&mut self.options.scene_seen) {
+            if s.name == name {
+                *seen = 1;
+            }
+        }
     }
 
     /// Starts the scenes of the museum: the screens are put aside, the VM
@@ -1180,6 +1292,13 @@ impl Session {
             &mut self.vm,
         );
         ctx.slots = slots;
+        ctx.lua = self.lua.host.as_mut().map(|host| LuaPart {
+            host,
+            db: &mut self.db,
+            unlocked: &self.achievements,
+            pointer: self.lua.pointer.unwrap_or((-1, -1)),
+            mouse_down: self.lua.mouse_down,
+        });
         let step = f(top.as_mut(), &mut ctx);
         let notes = ctx.take_notes();
         // A request made through the context (from `input`) is taken by `f`;
@@ -1190,6 +1309,7 @@ impl Session {
         };
         let slot_request = ctx.take_slot_request();
         self.screens.push(top);
+        self.apply_lua_requests();
         for n in notes {
             self.report(n);
         }
@@ -1205,7 +1325,14 @@ impl Session {
             ScreenStep::Continue => {}
             ScreenStep::Push(n) => self.push_screen(n),
             ScreenStep::Close(r) => {
-                self.screens.pop();
+                let left = self.screens.pop().and_then(|mut s| s.leftover());
+                if let Some(c) = left {
+                    self.display = c;
+                    self.transition = None;
+                    self.live = false;
+                    self.lua.held = true;
+                }
+                self.lua_dirty();
                 match r {
                     ScreenResult::Resume => {}
                     ScreenResult::Open(n) => self.push_screen(n),
@@ -1289,6 +1416,7 @@ impl Session {
     /// standing right behind the last message of the ring as that state and
     /// waits instead of running on into the next message.
     pub fn after_load(&mut self, window_states: &[u32]) {
+        self.lua_dirty();
         if !window_states.is_empty() {
             for i in 0..3 {
                 self.windows[i] = window_states.get(i).is_none_or(|&st| st == 0);
@@ -1302,9 +1430,24 @@ impl Session {
         if !self.windows[0] {
             return;
         }
-        let Some(&at) = self.vm.message_ring.back() else {
+        // Read: the messages of a `sync` group all come back.
+        let ring = &self.vm.message_ring;
+        let count = usize::from(self.sync.0).min(ring.len());
+        let group: Vec<usize> = ring.iter().skip(ring.len() - count).copied().collect();
+        let Some(&last) = ring.back() else {
             return;
         };
+        for (slot, &at) in group.iter().enumerate() {
+            self.message_again(at, Some(slot));
+        }
+        if group.is_empty() {
+            self.message_again(last, None);
+        }
+    }
+
+    /// Shows the message whose opcode stands at `at` again, all of it at
+    /// once, and waits when the script stands right behind it.
+    fn message_again(&mut self, at: usize, slot: Option<usize>) {
         let sc = self.vm.script();
         let Some(ins) = sc
             .instructions()
@@ -1332,7 +1475,11 @@ impl Session {
         self.message = Some((name.clone(), text.clone()));
         if let Some(ui) = &mut self.ui {
             // Speed factor 0 shows all of the text at once.
-            let notes = ui.set_message(name.as_deref(), &text, self.now_ms, 0.0, true);
+            let (name, now) = (name.as_deref(), self.now_ms);
+            let notes = match slot {
+                Some(n) => ui.set_group_message(n, name, &text, now, 0.0, true),
+                None => ui.set_message(name, &text, now, 0.0, true),
+            };
             for n in notes {
                 self.report(n);
             }
@@ -1413,18 +1560,66 @@ impl Session {
     /// and eye frame show without a new commit; otherwise from the list as
     /// it was at the commit.
     fn compose_committed(&self, shown: Option<&Canvas>) -> Canvas {
+        self.compose_with(shown, self.options.effects & !FX_MASKS)
+    }
+
+    /// The picture a thumbnail of a save slot is made from: what the screen
+    /// will show, with the masks of its pictures.
+    pub(crate) fn thumbnail_scene(&self) -> Canvas {
+        if !self.has_masks() {
+            return self.snapshot_final();
+        }
+        let fx = self.options.effects | FX_MASKS;
+        self.draw_over(self.compose_with(Some(&self.display), fx))
+    }
+
+    fn has_masks(&self) -> bool {
+        let slots = if self.live {
+            &self.layers.slots
+        } else {
+            &self.committed
+        };
+        slots
+            .iter()
+            .filter_map(|s| s.variants.as_ref())
+            .any(|v| v.mask.is_some() || v.ahe_mask.is_some())
+    }
+
+    fn compose_with(&self, shown: Option<&Canvas>, fx: u32) -> Canvas {
         let (w, h) = (self.config.width, self.config.height);
         if self.live {
-            compose_slots_where(&self.layers.slots, w, h, self.view.cur, shown, |s| {
-                self.committed_ids.contains(&s.id)
+            compose_slots_where(&self.layers.slots, w, h, self.view.cur, shown, fx, |s| {
+                self.committed_ids.contains(&s.id) && self.shows(s)
             })
         } else {
-            compose_slots(&self.committed, w, h, self.view.cur, shown)
+            compose_slots_where(&self.committed, w, h, self.view.cur, shown, fx, |s| {
+                self.shows(s)
+            })
+        }
+    }
+
+    /// Whether the effect switches let a layer show.
+    fn shows(&self, s: &Slot) -> bool {
+        kind_shown(s.kind, self.options.effects, self.tasks.has_script(s.id))
+    }
+
+    /// Draws the scene again after the effect switches changed.
+    fn effects_after(&mut self) {
+        let fx = self.options.effects;
+        let changed = std::mem::replace(&mut self.shown_effects, fx) ^ fx;
+        if changed & FX_UNDER_HAIR != 0 {
+            self.reload_bustups();
+        }
+        if changed != 0 {
+            self.recompose();
         }
     }
 
     /// Draws the committed layers again with the current view offset.
     fn recompose(&mut self) {
+        if self.lua.held {
+            return;
+        }
         match &self.transition {
             Some(t) => {
                 let new = self.compose_committed(Some(&t.old));
@@ -1443,7 +1638,7 @@ impl Session {
     /// Read: the original marks the whole screen dirty on every frame while
     /// an afterimage slot is shown, so the trail keeps building between
     /// commits. Draws the committed layers again each frame then.
-    fn step_afterimage(&mut self) {
+    fn step_afterimage(&mut self) -> bool {
         let shown = |s: &Slot| {
             s.state == State::Visible
                 && s.effect
@@ -1461,6 +1656,7 @@ impl Session {
         if on {
             self.recompose();
         }
+        on
     }
 
     /// One step of the view, at most once in `view_step_ms`: the chase
@@ -1592,6 +1788,7 @@ impl Session {
     pub(crate) fn commit(&mut self, id: i32, time: i32, rule: Option<Canvas>) {
         // Read: the commit sets the action level back to 0.
         self.action_level = 0;
+        self.sync = (0, 0);
         // Read: with skip on, or the wipe switch off, the transition step
         // finishes at once.
         let id = if self.skip || !self.wipe_on() { 0 } else { id };
@@ -1620,13 +1817,8 @@ impl Session {
             .map(|s| s.id)
             .collect();
         self.live = false;
-        let new = compose_slots(
-            &self.committed,
-            self.config.width,
-            self.config.height,
-            self.view.cur,
-            Some(&old),
-        );
+        let new = self.compose_committed(Some(&old));
+        self.lua.held = false;
         // A number without a kernel ends the transition at once, as the
         // original does.
         if !transition::is_supported(id) && !self.skip {
@@ -1707,7 +1899,7 @@ impl Session {
     /// frame.
     fn fetch_bustup(&mut self, name: &str) -> Option<Rc<crate::bustup::Bustup>> {
         let opts = crate::bustup::Options {
-            hair: self.config.hair,
+            hair: self.config.hair && self.options.effects & FX_UNDER_HAIR != 0,
             hair_suffix: self.config.hair_suffix.clone(),
             eye_frames: self.config.eye_frames,
             outfit_stages: self.config.outfit_stages,
@@ -1736,7 +1928,7 @@ impl Session {
                         Some(bl) if bl.frame < b.frames() => bl.frame,
                         _ => 0,
                     };
-                    let pic = Rc::new(b.render(frame));
+                    let pic = Rc::new(b.render_tinted(frame, self.colour.active()));
                     set = Some(b);
                     (Some(pic), State::Visible)
                 }
@@ -1764,6 +1956,17 @@ impl Session {
         s.picture = pic;
         s.state = state;
         s.blink = blink;
+        let (id, kind) = (s.id, s.kind);
+        s.variants = Variants::load(self.assets.as_mut(), self.game_cfg.as_ref(), kind, name);
+        if is_parts(kind) {
+            // Read: a parts object looks for a script with the name of its
+            // new picture and starts it; the old one ends either way.
+            self.tasks.drop_script(id);
+            if state == State::Visible && self.assets.script(name).is_some() {
+                self.attach_script(pos, name);
+            }
+        }
+        let s = &mut self.layers.slots[pos];
         let (kind, h) = (s.kind, dress::first_part(s.picture.as_deref()));
         let fixed = self.tall_cfg();
         let shift = self.tall_shift(fixed.as_ref(), kind, name, h);
@@ -1778,10 +1981,11 @@ impl Session {
     fn step_blinks(&mut self) -> bool {
         let now = self.now_ms;
         let mut changed = false;
+        let tint = self.colour.active();
         for s in self.layers.slots.iter_mut() {
             let Some(b) = s.blink.as_mut() else { continue };
             if b.step(now, &mut self.crt) {
-                s.picture = Some(Rc::new(b.set.render(b.frame)));
+                s.picture = Some(Rc::new(b.set.render_tinted(b.frame, tint)));
                 changed = true;
             }
         }
@@ -1791,7 +1995,8 @@ impl Session {
     fn free_slot(&mut self, pos: usize) {
         let id = self.layers.slots[pos].id;
         self.tasks.drop_slot(id);
-        self.layers.free(pos);
+        self.layers.remove(pos);
+        self.saves.layer_removed(pos);
     }
 
     /// Makes sure there is a slot at list position `idx` and resets it to
@@ -1846,6 +2051,9 @@ impl Session {
             return;
         }
         let kind = kind as u32;
+        if marks_cg(kind) {
+            self.mark_cg(name);
+        }
         match kind {
             // The screen effect keys: not a picture kind, nothing happens.
             0xE0.. => {}
@@ -1861,7 +2069,8 @@ impl Session {
                 self.tasks.finish_all(&mut self.layers);
                 self.tasks.clear();
                 self.layers.clear();
-                let p = self.layers.alloc(kind, name);
+                self.colour.background = crate::tint::of_background(self.game_cfg(), name);
+                let p = self.layers.push(kind, name);
                 self.set_picture(p, name);
             }
             2 | 0xB | 0xF | 0x10 | 0x11 | 0x12 => {
@@ -1882,7 +2091,7 @@ impl Session {
                     self.set_picture(p, name);
                     self.layers.move_to_tail(p)
                 } else {
-                    let p = self.layers.alloc(kind, name);
+                    let p = self.layers.push(kind, name);
                     if name != "reserved" {
                         self.set_picture(p, name);
                     }
@@ -1909,7 +2118,7 @@ impl Session {
                         self.layers.slots[p].name = name.to_string();
                         p
                     }
-                    None => self.layers.alloc(3, name),
+                    None => self.layers.push(3, name),
                 };
                 self.set_picture(p, name);
             }
@@ -1918,7 +2127,7 @@ impl Session {
                 // A button is found by name first; loading it again moves it.
                 let p = match self.layers.find_name(name) {
                     Some(p) => p,
-                    None => self.layers.alloc(kind, name),
+                    None => self.layers.push(kind, name),
                 };
                 self.set_picture(p, name);
                 let s = &mut self.layers.slots[p];
@@ -1926,7 +2135,7 @@ impl Session {
             }
             _ => {
                 self.report(format!("picture kind {kind:#x}: handled like kind 2"));
-                let p = self.layers.alloc(kind, name);
+                let p = self.layers.push(kind, name);
                 self.set_picture(p, name);
             }
         }
@@ -1948,6 +2157,9 @@ impl Session {
         if !CHANGE_KINDS.contains(&kind) {
             self.report(format!("image_change kind {kind:#x}"));
             return Ok(());
+        }
+        if marks_cg(kind as u32) {
+            self.mark_cg(&name);
         }
         let pos = if layer > 0 {
             if layer >= MAX_LAYERS {
@@ -2147,7 +2359,7 @@ impl Session {
         // Read: only the layers made as a parts object (kinds 2, 0xB and
         // 0x10 to 0x12) take a script; the others are logged as not
         // changeable and nothing happens.
-        if !matches!(self.layers.slots[pos].kind, 2 | 0xB | 0x10 | 0x11 | 0x12) {
+        if !is_parts(self.layers.slots[pos].kind) {
             self.report(format!("attach on layer {layer}: not a parts object"));
             return Ok(());
         }
@@ -2181,13 +2393,18 @@ impl Session {
             }
             return Ok(());
         }
-        let Some(script) = self.load_keyframes(&name, 0) else {
-            return Ok(());
+        self.attach_script(pos, &name);
+        Ok(())
+    }
+
+    /// Starts the keyframe script `name` on the parts object at `pos`.
+    fn attach_script(&mut self, pos: usize, name: &str) {
+        let Some(script) = self.load_keyframes(name, 0) else {
+            return;
         };
-        let anim = PartsAnim::start(id, script, self.now_ms);
+        let anim = PartsAnim::start(self.layers.slots[pos].id, script, self.now_ms);
         anim.show_first(&mut self.layers.slots[pos], &mut self.tasks.notes);
         self.tasks.add_parts(anim);
-        Ok(())
     }
 
     // ---- input ----
@@ -2206,6 +2423,7 @@ impl Session {
         }
         self.tasks.finish_all(&mut self.layers);
         if self.wait == Wait::Message {
+            self.sync = (0, 0);
             // Read: the end of a message stops its voices.
             if let Some(side) = &mut self.sound {
                 side.sound.stop_voices();
@@ -2408,28 +2626,23 @@ impl Session {
             return Ok(false);
         }
         self.now_ms += self.config.frame_ms.max(1) as u64;
+        self.auto_hide_step();
         self.sound_sync();
         self.skip_poll();
         self.movie_step();
+        self.notice_step();
         if self.screen_open() {
-            // The scene and the script stand still under a screen.
+            // The scene and the script stand still under a screen, but for
+            // a custom state that asked for the objects to move on.
+            self.step_under_state();
             if let Some(step) = self.with_top(|sc, ctx| sc.frame(ctx)) {
                 self.apply_step(step);
             }
             self.dress_after();
             return Ok(!self.quit);
         }
-        self.step_transition();
-        self.tasks.step(&mut self.layers, self.now_ms);
-        let blinked = self.step_blinks();
-        if std::mem::take(&mut self.tasks.dirty) || blinked {
-            self.live = true;
-        }
-        for n in std::mem::take(&mut self.tasks.notes) {
-            self.report(n);
-        }
-        self.step_view();
-        self.step_afterimage();
+        self.effects_after();
+        self.step_scene();
         if self.wait == Wait::Map {
             self.map_hover();
             self.pmap_frame();
@@ -2469,7 +2682,51 @@ impl Session {
         if self.wait == Wait::None && self.flash.is_none() {
             self.engine_step()?;
         }
+        self.info_window_step();
         Ok(!self.quit)
+    }
+
+    /// Moves the transition, the layer actions, the eyes and the view on to
+    /// the clock. Returns whether the picture changed.
+    fn step_scene(&mut self) -> bool {
+        let progress = |s: &Session| s.transition.as_ref().map(|t| t.p);
+        let before = (progress(self), self.view.cur);
+        self.step_transition();
+        self.tasks.step(&mut self.layers, self.now_ms);
+        let blinked = self.step_blinks();
+        let dirty = std::mem::take(&mut self.tasks.dirty) || blinked;
+        if dirty {
+            self.live = true;
+        }
+        for n in std::mem::take(&mut self.tasks.notes) {
+            self.report(n);
+        }
+        self.step_view();
+        let trailing = self.step_afterimage();
+        dirty || trailing || before != (progress(self), self.view.cur)
+    }
+
+    /// While a custom state is on top and its last `update` called
+    /// `UpdateObject`, the scene moves on for it.
+    fn step_under_state(&mut self) {
+        if self.screens.last().is_none_or(|s| s.name() != "state") {
+            return;
+        }
+        let asked = self
+            .lua
+            .host
+            .as_mut()
+            .is_some_and(|h| std::mem::take(&mut h.state.update_used));
+        if !asked {
+            return;
+        }
+        let changed = self.step_scene();
+        if changed {
+            self.lua_scene();
+        }
+        if let Some(h) = &mut self.lua.host {
+            h.state.objects_changed = changed;
+        }
     }
 
     /// Jumps the clock over a stretch where nothing can happen.
@@ -2478,6 +2735,12 @@ impl Session {
         if moving {
             return;
         }
+        // Not past the next change of a notice window.
+        let notice = self.notices.as_ref();
+        let limit = match notice.and_then(|n| n.next_change(self.now_ms)) {
+            Some(t) => t.min(limit),
+            None => limit,
+        };
         if let Some(f) = &self.flash {
             // Nothing else happens during a flash, but the "on" and "off"
             // halves are visible; stop at the half boundaries.
@@ -2613,17 +2876,32 @@ impl Session {
                     self.set_window(0, true);
                 }
                 self.note_message(m.message as usize);
+                // Read: `sync` shows the next messages together. All but
+                // the last let the script go on; the auto wait is the
+                // longest of the group.
+                let (count, left) = self.sync;
+                let slot = (count > 0).then(|| (count as i32 - left - 1).max(0) as usize);
+                let last = left <= 0;
+                self.sync = if last && self.skip {
+                    (0, 0)
+                } else {
+                    (count, left - 1)
+                };
                 let voice_ms = self.start_voices(&voices);
-                self.auto_wait = self.auto_wait_ms(&text, voice_ms);
+                let wait = self.auto_wait_ms(&text, voice_ms);
+                self.auto_wait = match slot {
+                    Some(1..) => self.auto_wait.max(wait),
+                    _ => wait,
+                };
                 self.message = Some((name.clone(), text.clone()));
+                let (now, speed, skip) = (self.now_ms, self.options.text_speed, self.skip);
                 let notes = match &mut self.ui {
-                    Some(ui) => ui.set_message(
-                        name.as_deref(),
-                        &text,
-                        self.now_ms,
-                        self.options.text_speed,
-                        self.skip,
-                    ),
+                    Some(ui) => match slot {
+                        Some(n) => {
+                            ui.set_group_message(n, name.as_deref(), &text, now, speed, skip)
+                        }
+                        None => ui.set_message(name.as_deref(), &text, now, speed, skip),
+                    },
                     None => Vec::new(),
                 };
                 for n in notes {
@@ -2631,7 +2909,7 @@ impl Session {
                 }
                 self.show_face(face.as_deref());
                 self.events.push(Event::Message { name, text });
-                if !self.skip {
+                if !self.skip && last {
                     self.wait = Wait::Message;
                     if !self.ui_revealing() {
                         self.set_auto_deadline();
@@ -2701,6 +2979,11 @@ impl Session {
                 let (layer, name) = (self.vm.arg(1)?, self.arg_text(2)?);
                 match (self.layers.index(layer), name) {
                     (Some(p), Some(n)) if !self.layers.slots[p].is_free() => {
+                        self.mark_cg(&n);
+                        if p == 0 {
+                            self.colour.background =
+                                crate::tint::of_background(self.game_cfg(), &n);
+                        }
                         self.set_picture(p, &n)
                     }
                     _ => self.report(format!("image_replace on layer {layer}")),
@@ -2730,14 +3013,15 @@ impl Session {
             }
             0x25 => {
                 if let Some(n) = self.arg_text(1)? {
-                    if !self.options.cg_seen_names.contains(&n) {
-                        self.options.cg_seen_names.push(n.clone());
-                    }
+                    self.mark_cg(&n);
                     self.events.push(Event::CgSeen(n));
                 }
             }
             0x26 => {
                 let (w, on) = (self.vm.arg(1)?, self.vm.arg(2)?);
+                if self.lua.windows.show(w, on != 0) {
+                    return Ok(());
+                }
                 match usize::try_from(w).ok().filter(|&w| w < 4) {
                     Some(w) => self.set_window(w, on != 0),
                     None => self.report(format!("window_show({w}, {on})")),
@@ -2846,10 +3130,9 @@ impl Session {
                     if self.replay.is_some() {
                         self.next_replay();
                     }
-                } else if let Some(name) = self.vm.string(n) {
-                    if !self.options.scene_seen_names.contains(&name) {
-                        self.options.scene_seen_names.push(name);
-                    }
+                } else if let Ok(name) = self.vm.script().label_name(n as usize) {
+                    // Read: the number is one of the label table.
+                    self.mark_scene(&name);
                 }
                 self.events.push(Event::SceneMark(n));
             }
@@ -2867,6 +3150,14 @@ impl Session {
                         return Ok(());
                     }
                     if self.open_named(&cmd) {
+                        return Ok(());
+                    }
+                    // A custom state that did not open was reported.
+                    if self.lua.host.is_some() && crate::screens::state_name(&cmd).is_some() {
+                        return Ok(());
+                    }
+                    if crate::expr::assign(&mut self.vm, &mut self.db, &cmd) {
+                        self.lua_dirty();
                         return Ok(());
                     }
                     let handled = match self.host.as_mut() {
@@ -2889,7 +3180,9 @@ impl Session {
             }
             0x41 => {
                 if let Some(s) = self.arg_text(1)? {
-                    self.events.push(Event::Lua(s));
+                    self.events.push(Event::Lua(s.clone()));
+                    self.with_lua(|h, c| h.run(c, &s));
+                    self.lua_dirty();
                 }
             }
             op => self.report(format!("engine opcode {op:#04x}")),

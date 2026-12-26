@@ -1,6 +1,7 @@
 //! The window settings of `bsxx.cfg`, as typed structs filled from the
 //! reader in `bsxx_format::cfg`. Only the keys the window drawing needs.
 
+use crate::screens::config::{FX_EX_COUNTER, FX_X_COUNTDOWN};
 use bsxx_format::cfg::{Config, Section};
 
 /// A rectangle: position and size.
@@ -61,6 +62,54 @@ pub struct MessageWindowCfg {
     pub unagashi_pos: (i32, i32),
     pub unagashi_info: Option<StripCfg>,
     pub unagashi_speed: i32,
+    /// The lamp that shows the cut-in switch.
+    pub cut_in: Option<IconCfg>,
+    /// Counters over the window: the `x point counter`, then `ex counter1`
+    /// and on.
+    pub counters: Vec<CounterCfg>,
+    /// The slots for messages shown together (`mm` keys).
+    pub multi: MultiCfg,
+}
+
+/// A counter of the message window: a strip whose frame is the value of a
+/// variable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CounterCfg {
+    pub variable: String,
+    pub strip: StripAt,
+    /// The bit of `Options::effects` that shows it.
+    pub effect: u32,
+}
+
+/// Where the messages of a `sync` group go.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MultiCfg {
+    /// Number of slots, 0 for none.
+    pub slots: usize,
+    /// Pixels between the text of one slot and the next slot.
+    pub interval: i32,
+    pub name: RectCfg,
+    pub name_color: u32,
+    /// 0 left, 1 centre, 2 right.
+    pub name_align: i32,
+    pub text: RectCfg,
+}
+
+/// When a window goes away by itself (`auto hide`, `show area`). It only
+/// does while the window's hold switch is off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AutoHideCfg {
+    /// Milliseconds the window stays at least once it came back.
+    pub after_ms: u32,
+    /// The pointer in here brings the window back and keeps it.
+    pub area: RectCfg,
+}
+
+impl AutoHideCfg {
+    pub fn contains(&self, x: i32, y: i32) -> bool {
+        let a = &self.area;
+        x >= a.x && x < a.x + a.w && y >= a.y && y < a.y + a.h
+    }
 }
 
 /// One `design%d` block of `[select window]`.
@@ -152,6 +201,7 @@ pub struct GameMenuCfg {
     pub hold: Option<IconCfg>,
     /// `sync button pos`: the system buttons follow the window.
     pub sync_button_pos: bool,
+    pub auto_hide: AutoHideCfg,
 }
 
 /// `[information window]` and `[extra window]`: a picture and a hold icon.
@@ -161,6 +211,7 @@ pub struct PlainWindowCfg {
     pub base_pos: Option<(i32, i32)>,
     pub hold: Option<IconCfg>,
     pub sync_button_pos: bool,
+    pub auto_hide: AutoHideCfg,
 }
 
 /// The pictures of one row of the extra window's gauge: `info%d` and
@@ -205,6 +256,19 @@ pub struct WindowsCfg {
     /// extra) a bit set of the windows that are shown and hidden with it
     /// (bit n is window n).
     pub follow: [u8; 4],
+}
+
+impl WindowsCfg {
+    /// The automatic hiding of a window. The message window reads no such
+    /// keys.
+    pub fn auto_hide(&self, window: usize) -> AutoHideCfg {
+        match window {
+            1 => self.game.auto_hide,
+            2 => self.info.auto_hide,
+            3 => self.extra.auto_hide,
+            _ => AutoHideCfg::default(),
+        }
+    }
 }
 
 const WINDOW_KEYS: [&str; 4] = ["mesg", "game", "info", "extr"];
@@ -321,6 +385,54 @@ fn load_message(sec: &Section) -> MessageWindowCfg {
         unagashi_pos: pair(sec, "unagashi pos").unwrap_or((0, 0)),
         unagashi_info,
         unagashi_speed: int(sec, "unagashi speed").unwrap_or(0),
+        cut_in: icon(sec, "cut-in icon", "cut-in pos"),
+        counters: load_counters(sec),
+        multi: load_multi(sec),
+    }
+}
+
+fn load_counters(sec: &Section) -> Vec<CounterCfg> {
+    let mut out = Vec::new();
+    let mut add = |variable: String, key: &str, effect: u32| {
+        if let Some(strip) = strip_at(sec, key).filter(|_| !variable.is_empty()) {
+            out.push(CounterCfg {
+                variable,
+                strip,
+                effect,
+            });
+        }
+    };
+    add(
+        text(sec, "x point variable").unwrap_or_default(),
+        "x point counter",
+        FX_X_COUNTDOWN,
+    );
+    for (i, v) in sec.list("ex counter").into_iter().take(3).enumerate() {
+        add(
+            v.to_string(),
+            &format!("ex counter{}", i + 1),
+            FX_EX_COUNTER << i,
+        );
+    }
+    out
+}
+
+fn load_multi(sec: &Section) -> MultiCfg {
+    let align = int(sec, "mm name align").unwrap_or(0);
+    MultiCfg {
+        slots: int(sec, "multi messages").unwrap_or(0).clamp(0, 255) as usize,
+        interval: int(sec, "mm interval").unwrap_or(0),
+        name: rect(sec, "mm name"),
+        name_color: color(sec, "mm name color"),
+        name_align: if (0..=2).contains(&align) { align } else { 0 },
+        text: rect(sec, "mm text"),
+    }
+}
+
+fn load_auto_hide(sec: &Section) -> AutoHideCfg {
+    AutoHideCfg {
+        after_ms: int(sec, "auto hide").unwrap_or(0).max(0) as u32,
+        area: rect(sec, "show area"),
     }
 }
 
@@ -355,6 +467,7 @@ fn load_plain(sec: &Section) -> PlainWindowCfg {
         base_pos: pair(sec, "base pos"),
         hold: icon(sec, "hold icon", "hold pos"),
         sync_button_pos: int(sec, "sync button pos").unwrap_or(0) != 0,
+        auto_hide: load_auto_hide(sec),
     }
 }
 
@@ -422,22 +535,23 @@ fn load_gauge(sec: &Section) -> GaugeCfg {
     }
 }
 
+/// The lines of `[system button]`. Read: a line is divided at commas, spaces
+/// and tabs alike and makes a button only when that gives five items, the
+/// last of four letters or more; the first four name the window.
 fn load_buttons(sec: &Section) -> Vec<SystemButtonCfg> {
+    let num = |v: &str| bsxx_format::cfg::int_value(v).unwrap_or(0) as i32;
     sec.entries()
         .iter()
         .filter_map(|(key, _)| {
-            let f = sec.list(key);
-            let name = f.first().filter(|n| !n.is_empty())?.to_string();
-            let n = ints_from(sec, key, 1);
+            let [name, frames, x, y, window] = sec.words(key)[..] else {
+                return None;
+            };
             Some(SystemButtonCfg {
                 key: key.trim().to_ascii_lowercase(),
-                name,
-                frames: n.first().copied().unwrap_or(4),
-                pos: (
-                    n.get(1).copied().unwrap_or(0),
-                    n.get(2).copied().unwrap_or(0),
-                ),
-                window: f.get(4).map(|w| w.to_ascii_lowercase()).unwrap_or_default(),
+                name: name.to_string(),
+                frames: num(frames),
+                pos: (num(x), num(y)),
+                window: window.get(..4)?.to_ascii_lowercase(),
             })
         })
         .collect()
@@ -474,6 +588,7 @@ pub fn from_config(cfg: &Config) -> WindowsCfg {
             cut_in: icon(game, "cut-in icon", "cut-in pos"),
             hold: icon(game, "hold icon", "hold pos"),
             sync_button_pos: int(game, "sync button pos").unwrap_or(0) != 0,
+            auto_hide: load_auto_hide(game),
         },
         info: load_plain(sec("information window")),
         info_extra: load_info(sec("information window")),
@@ -487,6 +602,34 @@ pub fn from_config(cfg: &Config) -> WindowsCfg {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn system_buttons_divide_at_commas_and_blanks() {
+        let c = load(
+            b"[system button]\nsave = s, 4, 410, 125, game\nquick load\t= q,  4, 308, 125 game\n\
+              load = l, 4, 512, 125\nlog = g, 4, 1, 2, game, 3\ndress = d, 4, 1, 2, me\n",
+        );
+        let got: Vec<_> = c
+            .buttons
+            .iter()
+            .map(|b| {
+                (
+                    b.key.as_str(),
+                    b.name.as_str(),
+                    b.frames,
+                    b.pos,
+                    b.window.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("save", "s", 4, (410, 125), "game"),
+                ("quick load", "q", 4, (308, 125), "game"),
+            ]
+        );
+    }
 
     #[test]
     fn reads_follow_window_view() {

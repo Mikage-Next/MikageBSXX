@@ -3,13 +3,15 @@
 `bsxx-player` is a window around the runtime (see [runtime.md](runtime.md)). It draws the runtime's picture, passes mouse and keyboard to it, and plays its sound. It keeps no game logic of its own.
 
 ```sh
-cargo run --release -p bsxx-player -- <game folder or .iso>
+cargo run --release -p bsxx-player -- <game folder, .iso or .mdf>
 ```
 
 With no path, the current folder is used when it holds `bsxx.dat`; otherwise the usage is printed. Options:
 
 - `--font FILE`: the font for the message text (see below).
 - `--no-audio`: do not open a sound device.
+
+![The desktop player's picture: a scene of 館](screenshots/yakata-scene.webp)
 
 ## Window
 
@@ -45,7 +47,7 @@ Movies (`movie/op.mpg`, `movie/staffroll.mpg`, MPEG-1 with MP2 audio) are decode
 
 ## Saves
 
-Saves go to the `save` folder next to the game's `bsxx.dat`. When the folder given holds the game in a subfolder (for example `Files/` beside `INSTALL.DAT`), that subfolder is the game folder, so the saves go to `Files/save`. A `save` folder that exists is reused (any letter case); it is created only when missing. For a disc image (`.iso`) the `save` folder is made next to the image. It holds the original save files (`common.dat`, `no001` and so on; see [saves.md](saves.md)), so saves of the original engine and the player can be swapped. `common.dat` is read at start (its volumes and all player settings are applied, including full screen) and written when the window closes, as the original does when it ends (a slot save writes it too), and the path is printed at start. The owner's choice, not the original's: when there is no `common.dat` to read, the master volume starts at 30% and every other volume at 50%. The master volume and the BGM selector are kept in `common.dat` like the other settings. If the folder can't be created (a read-only folder), saves are off and the player says so.
+Saves go to the `save` folder next to the game's `bsxx.dat`. When the folder given holds the game in a subfolder (for example `Files/` beside `INSTALL.DAT`), that subfolder is the game folder, so the saves go to `Files/save`. A `save` folder that exists is reused (any letter case); it is created only when missing. For a disc image (`.iso` or `.mdf`) the `save` folder is made next to the image; when that one already holds another game's saves (several images in one folder), a folder with the image's name gets the `save` folder instead. It holds the original save files (`common.dat`, `no001` and so on; see [saves.md](saves.md)), so saves of the original engine and the player can be swapped. `common.dat` is read at start (its volumes and all player settings are applied, including full screen) and written when the window closes, as the original does when it ends (a slot save writes it too), and the path is printed at start. The owner's choice, not the original's: when there is no `common.dat` to read, the master volume starts at 30% and every other volume at 50%. The master volume and the BGM selector are kept in `common.dat` like the other settings. If the folder can't be created (a read-only folder), saves are off and the player says so.
 
 ## Font
 
@@ -70,11 +72,15 @@ The `audio` cargo feature (on by default) holds this. `cargo build -p bsxx-playe
 
 ## Android and iOS
 
-The same player runs on phones and tablets, in landscape, full screen. The game files are not in the app: copy a game folder (or its `.iso`) to the device. The app opens a list of folders; games are green (a folder with `bsxx.dat`, an installer layout with `Files/`, or an `.iso`). Tap a folder to open it, a game to play it. The list remembers the folder and the last six games. When the game quits, the list comes back.
+The same player runs on phones and tablets, with a library in front of the games. The library turns with the device; a game is always shown in landscape. The app draws its own pages, so they look the same on both systems. The game files are not in the app: copy a game folder (or its `.iso`) to the device.
+
+Library: the app searches the games folder, three folders deep, for games (a folder with `bsxx.dat`, an installer layout with `Files/`, or an `.iso` or `.mdf` image). The game played last is on top; "Continue" goes on from its newest save. The others follow as covers with their titles, last played first. A tap on a cover opens the game's page: play from the title, or start from one of its saves. Starting from a save runs the game's own start unseen, up to its first screen, and then loads the slot as the game's load screen does. "Hide from library" only takes the game off the list; its files stay.
 
 Saves go to the game's `save` folder as on the desktop, so they move between the desktop and the phone with the game folder.
 
-Touch:
+![The library](screenshots/app-library.webp)
+
+### Playing by touch
 
 | Gesture | Does |
 | --- | --- |
@@ -83,13 +89,34 @@ Touch:
 | Swipe down or up | wheel up or down (down opens the backlog) |
 | Long press, or tap with two fingers | right click (hides the window, goes back) |
 | Hold two fingers | skip, as Ctrl, until they lift |
-| Back button (Android) | right click; in the list, up one folder |
+| Back button (Android) | right click; closes the menu |
+
+![A game with the buttons beside it](screenshots/app-game.webp)
+
+The black bars beside the picture hold buttons: Menu, Hide and Quick save on the left, Backlog, Voice, Auto and Skip on the right. They never cover the picture. When the bars are too narrow the picture gets a little smaller; with a wide game on a tablet the buttons go below it. They press the buttons of the game's own menu, so one the game doesn't have is missing, and one it has switched off is dim. While a screen of the game is open, Hide is Back.
+
+Menu holds the game: save, load, quick load, the game's settings, status, outfits, voice, backlog, and "Back to library" (a second tap leaves). The first game shows the gestures once.
 
 The game waits while the app is in the background, and `common.dat` is written then, since the system may end a background app.
 
+### Settings
+
+| Setting | |
+| --- | --- |
+| Buttons beside the game | off gives the picture the whole screen |
+| Swap sides | the two sides change places |
+| Button names | the words under the buttons |
+| Covers | the title alone, or the game's title screen, once you have played it |
+| Look | light, dark, or as the system |
+| Games folder | Android only; on iOS it is fixed |
+| Text font | the system's, or a font file from the `fonts` folder in the games folder |
+| Show hidden games | brings all of them back |
+
+The first font file in `fonts` is used until another choice is made. It goes before the font the game names.
+
 ### Android
 
-Android 8 or newer. The APK holds arm64, armv7 and x86_64 code. The list starts in the shared storage (`/storage/emulated/0`); put the games anywhere there, for example in `Download` or a `Games` folder. Reading them and writing the saves next to them needs access to all files on Android 11 and later: tap the orange row at the top of the list, allow the access in the system page that opens, and go back. Older versions ask for the storage permission.
+Android 8 or newer. The APK holds arm64, armv7 and x86_64 code. Put the games anywhere in the shared storage (`/storage/emulated/0`), for example in a `Games` folder. Reading them and writing the saves next to them needs access to all files on Android 11 and later: the app's first page opens the system page for it; allow it there and go back. Older versions ask for the storage permission. Then choose the games folder.
 
 Text uses the system's Noto CJK fonts.
 
@@ -99,7 +126,7 @@ Build: `mobile/android/build-apk.sh OUT.apk VERSION` with the Android SDK, the N
 
 iOS 14 or newer. The release has an unsigned IPA (`-ios-unsigned.ipa`); Apple only runs apps signed for the device, so install it with a sideloading tool that signs it with your Apple ID, such as AltStore, SideStore or Sideloadly. With a free Apple ID the signature lasts seven days and the tool has to refresh it.
 
-The games go in the app's Documents folder: in the Files app it is "On My iPhone" (or iPad) › "bsxx-rs"; from a computer, Finder (or iTunes) file sharing shows the same folder. A font file put in its `fonts` folder goes before the system fonts; without one, the system's font folder is searched for Japanese and Chinese faces.
+The games go in the app's Documents folder: in the Files app it is "On My iPhone" (or iPad) › "bsxx-rs"; from a computer, Finder (or iTunes) file sharing shows the same folder. "Add games" (the plus) has these steps and opens the Files app. New games show up when the app comes back to the front. A font file put in its `fonts` folder goes before the system fonts; without one, the system's font folder is searched for Japanese and Chinese faces.
 
 Build: `mobile/ios/build-ipa.sh OUT.ipa VERSION` on macOS with Xcode and the `aarch64-apple-ios` target.
 
@@ -111,6 +138,6 @@ The GitHub workflow in `.github/workflows/release.yml` builds the player and the
 
 - Movies are decoded on the main thread; a slow machine may stutter.
 - No file dialog on the desktop; the game is given on the command line.
-- On iOS only the app's own Documents folder is listed (no iCloud Drive or other providers yet).
+- On iOS only the app's own Documents folder is searched (no iCloud Drive or other providers yet).
 - Opening a game scans the system fonts for the face the game names, which takes a moment on a phone.
 - The sound latency is about 80 ms plus the device's own buffer.

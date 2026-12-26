@@ -119,6 +119,43 @@ fn an_achievement_unlocks_once() {
 }
 
 #[test]
+fn an_achievement_shows_a_notice() {
+    let run = |effects: bool| {
+        let mut m = assets();
+        let cfg =
+            format!("{CFG}[notice]\nbase = note\nbase pos = 1, 0\ndisplay time = 1000\nmax = 1\n");
+        m.files.insert("bsxx.cfg".into(), cfg.into_bytes());
+        m.add("note", solid(1, 1, [255, 255, 255, 255]));
+        let mut a = Asm::new();
+        a.engine(0x37, &[S("実績解除 ID01")]);
+        a.message("m");
+        let mut s = session(&a, m);
+        if !effects {
+            s.options.effects &= !crate::screens::config::FX_ALL;
+        }
+        use bsxx_audio::{Class, MemoryFiles, Sound};
+        const TONE: &[u8] = include_bytes!("../../../bsxx-audio/tests/data/tone-mono.ogg");
+        let mut f = MemoryFiles::new();
+        f.insert(Class::Se, "achievement", TONE);
+        s.set_sound(Sound::new(Box::new(f), 8000));
+        let at = |s: &mut Session, ms: u64| {
+            s.advance(ms).unwrap();
+            let c = s.snapshot();
+            (c.rgba[4], c.rgba[0])
+        };
+        let a = at(&mut s, 128);
+        let b = at(&mut s, 400);
+        let c = at(&mut s, 1000);
+        (a, b, c)
+    };
+    let (a, b, c) = run(true);
+    assert!((60..200).contains(&a.0), "{a:?}");
+    assert!(b.0 >= 253 && b.1 == 0, "{b:?}");
+    assert_eq!(c, (0, 0));
+    assert_eq!(run(false).1, (0, 0));
+}
+
+#[test]
 fn achievements_go_through_common_dat() {
     let mut a = Asm::new();
     a.engine(0x37, &[S("実績解除 ID01")]);
@@ -203,4 +240,146 @@ fn the_bgm_selector_swaps_the_name_and_restarts_the_track() {
     let o = s.options.clone();
     crate::screens::config::push_volumes(&o, s.sound_mut().unwrap());
     assert_eq!(playing(&s), ["bgm13"]);
+}
+
+#[test]
+fn a_background_colours_the_characters() {
+    let make = || {
+        let mut m = assets();
+        let cfg = "[main window]\n[bu color adjustment]\nbg01a = *0xff80ff00\n";
+        m.files.insert("bsxx.cfg".into(), cfg.as_bytes().to_vec());
+        m.add("bu01f0011a", solid(W, H, [200, 100, 50, 255]));
+        m
+    };
+    fn bu(a: &mut Asm) {
+        a.engine(0x1E, &[S("bu01f0011a11"), I(3)]);
+    }
+    let run = |a: &Asm| {
+        let mut s = session(a, make());
+        s.run_until_blocked(1000).unwrap();
+        let p = s.layers.slots[1].picture.clone().unwrap();
+        (
+            p.parts[0].rgba[..4].to_vec(),
+            s.save_slot().layers.unwrap().colour,
+        )
+    };
+    // the background's own colour
+    let mut a = Asm::new();
+    a.engine(0x1E, &[S("bg01a"), I(1)]);
+    bu(&mut a);
+    a.quit();
+    let (px, saved) = run(&a);
+    assert_eq!(px, [100, 99, 0, 255]);
+    assert_eq!(saved.background, ('*' as u32, 0xff80_ff00));
+    // the script's wins, and stays over the next background
+    let mut a = Asm::new();
+    a.engine(0x37, &[S("color adjustment +0xff010203")]);
+    a.engine(0x1E, &[S("bg01a"), I(1)]);
+    bu(&mut a);
+    a.quit();
+    assert_eq!(run(&a).0, [200, 101, 52, 255]);
+    // off, and a background without an entry
+    for (cmd, bg) in [
+        ("color adjustment off", "bg01a"),
+        ("color adjustment on", "bg03"),
+    ] {
+        let mut a = Asm::new();
+        a.engine(0x37, &[S(cmd)]);
+        a.engine(0x1E, &[S(bg), I(1)]);
+        bu(&mut a);
+        a.quit();
+        assert_eq!(run(&a).0, [200, 100, 50, 255]);
+    }
+}
+
+#[test]
+fn sync_shows_messages_together() {
+    let mut a = Asm::new();
+    a.engine(0x37, &[S("sync 2")]);
+    a.message("one");
+    a.message("two");
+    a.message("three");
+    let mut s = session(&a, assets());
+    s.run_until_blocked(1000).unwrap();
+    // The first does not wait; the group waits at its last.
+    let texts = |s: &mut Session| -> Vec<String> {
+        s.take_events()
+            .into_iter()
+            .filter_map(|e| match e {
+                Event::Message { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(texts(&mut s), ["one", "two"]);
+    assert_eq!(s.wait, Wait::Message);
+    s.click();
+    s.run_until_blocked(1000).unwrap();
+    assert_eq!(texts(&mut s), ["three"]);
+    assert_eq!(s.wait, Wait::Message);
+}
+
+#[test]
+fn layer_count_and_clear_commands() {
+    let mut a = Asm::new();
+    a.variables.push("r".into());
+    a.engine(0x1E, &[S("bg"), I(1)]);
+    a.engine(0x24, &[I(0), I(0), I(0)]);
+    a.engine(0x24, &[I(1), I(0), I(0)]);
+    a.engine(0x37, &[S("get object count #r")]);
+    a.engine(0x37, &[S("clear object 2 - 1")]);
+    a.engine(0x37, &[S("clear object 0")]);
+    a.engine(0x37, &[S("forced LayerAction")]);
+    a.message("m");
+    let mut s = session(&a, assets());
+    s.vm.variables = vec![-1; 4];
+    s.run_until_blocked(1000).unwrap();
+    assert_eq!(s.vm.variables[0], 3);
+    assert_eq!(s.layers.len(), 1);
+    assert_eq!(s.action_level, 1);
+}
+
+#[test]
+fn pcall_gives_a_label_its_values() {
+    let mut a = Asm::new();
+    a.variables.push("r".into());
+    a.engine(0x37, &[S("pcall sub 2 + 3")]);
+    a.message("back");
+    a.quit();
+    a.label("sub");
+    a.message("called");
+    a.code.push(0x0A);
+    let mut m = assets();
+    let cfg = "[pcall parameter]\nsub = #r\n";
+    m.files.insert("bsxx.cfg".into(), cfg.as_bytes().to_vec());
+    let mut s = session(&a, m);
+    s.vm.variables = vec![-1; 4];
+    s.run_until_blocked(1000).unwrap();
+    assert_eq!(s.vm.variables[0], 5);
+    assert_eq!(s.message.as_ref().unwrap().1, "called");
+    s.click();
+    s.run_until_blocked(1000).unwrap();
+    assert_eq!(s.message.as_ref().unwrap().1, "back");
+}
+
+#[test]
+fn pan_keeps_one_side_per_character() {
+    let mut a = Asm::new();
+    a.engine(0x37, &[S("pan L02")]);
+    a.engine(0x37, &[S("pan R01")]);
+    a.engine(0x37, &[S("pan R02")]);
+    a.engine(0x37, &[S("pan X02")]);
+    a.message("m");
+    a.engine(0x37, &[S("pan off")]);
+    a.message("n");
+    let mut s = session(&a, assets());
+    s.run_until_blocked(1000).unwrap();
+    let key = |t: &str| {
+        let u: Vec<u16> = t.encode_utf16().collect();
+        [u[0], u[1]]
+    };
+    assert_eq!(s.pans, [(key("01"), 1.0), (key("02"), 1.0)]);
+    s.click();
+    s.run_until_blocked(1000).unwrap();
+    assert!(s.pans.is_empty());
 }

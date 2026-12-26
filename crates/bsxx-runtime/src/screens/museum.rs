@@ -30,6 +30,10 @@ pub const MODE_BGV: usize = 1;
 pub const MODE_CG: usize = 2;
 pub const MODE_SCENE: usize = 3;
 pub const MODE_BU: usize = 4;
+
+/// The mode of each button: the 2012 engine has no bgv mode (Read).
+const KINDS: [usize; MODES] = [MODE_BGM, MODE_BGV, MODE_CG, MODE_SCENE, MODE_BU];
+const KINDS_2012: [usize; 4] = [MODE_BGM, MODE_CG, MODE_SCENE, MODE_BU];
 /// Hit ids of the original's tables: mode buttons from here, and the way
 /// back to the title.
 pub const HIT_MODE0: u8 = 0x6b;
@@ -96,6 +100,38 @@ pub trait Room {
 
     fn drag(&mut self, ctx: &mut ScreenCtx, x: i32, y: i32) {
         let _ = (ctx, x, y);
+    }
+
+    /// The pointer moved; `hover` is what [`Room::hit`] finds there.
+    fn pointer(&mut self, ctx: &mut ScreenCtx, x: i32, y: i32, hover: Option<u32>) {
+        let _ = (ctx, x, y, hover);
+    }
+
+    /// The left button came up.
+    fn release(&mut self, ctx: &mut ScreenCtx) {
+        let _ = ctx;
+    }
+
+    /// The right or middle button; true when the room used it.
+    fn button(&mut self, ctx: &mut ScreenCtx, ev: Input) -> bool {
+        let _ = (ctx, ev);
+        false
+    }
+
+    /// A key; true when the room used it.
+    fn key(&mut self, ctx: &mut ScreenCtx, key: KeyCode) -> bool {
+        let _ = (ctx, key);
+        false
+    }
+
+    /// Text the input method committed.
+    fn text(&mut self, ctx: &mut ScreenCtx, text: &str) {
+        let _ = (ctx, text);
+    }
+
+    /// Where typed text goes, when the room takes text now.
+    fn text_area(&self) -> Option<(i32, i32, i32, i32)> {
+        None
     }
 
     /// The wheel turned over a point; positive is up.
@@ -171,6 +207,9 @@ pub struct Museum {
     buttons: Vec<Option<ModeButton>>,
     back: Option<Placed<Strip>>,
     state: u32,
+    /// The mode of each button.
+    kinds: &'static [usize],
+    /// The button chosen.
     mode: usize,
     looks: Vec<Option<ModeLook>>,
     gallery: Option<Gallery>,
@@ -198,7 +237,11 @@ impl Museum {
             .get("mode state")
             .map(|n| global_value(ctx.vm.script(), &ctx.vm.globals, n))
             .unwrap_or(0) as u32;
-        let buttons = (0..MODES)
+        let kinds: &[usize] = match ctx.vm.script().version.0 {
+            2 => &KINDS_2012,
+            _ => &KINDS,
+        };
+        let buttons = (0..kinds.len())
             .map(|k| {
                 let p = strip_entry(ctx, sec, &format!("mode{k}"))?;
                 let bit = sec.int(&format!("mode{k} state")).unwrap_or(0) as u32;
@@ -216,6 +259,7 @@ impl Museum {
             buttons,
             back,
             state,
+            kinds,
             mode: 0,
             looks: (0..MODES).map(|_| None).collect(),
             gallery: None,
@@ -226,14 +270,14 @@ impl Museum {
             pointer: (0, 0),
             opened_ms: ctx.now_ms,
         };
-        let last = ctx.options.museum.mode.min(MODES - 1);
+        let last = ctx.options.museum.mode.min(kinds.len() - 1);
         let first = if m.unlocked(last) { last } else { 0 };
         m.enter_mode(ctx, first);
         Some(m)
     }
 
     pub fn mode(&self) -> usize {
-        self.mode
+        self.kinds[self.mode]
     }
 
     fn unlocked(&self, k: usize) -> bool {
@@ -264,12 +308,12 @@ impl Museum {
             let (w, h) = ctx.size;
             let base = ctx
                 .cfg
-                .and_then(|c| c.section(MODE_SECTIONS[k]))
+                .and_then(|c| c.section(MODE_SECTIONS[self.kinds[k]]))
                 .and_then(|s| s.get("base"))
                 .and_then(|n| load_picture(ctx.assets, n, w, h));
             self.looks[k] = Some(ModeLook { base });
         }
-        match k {
+        match self.mode() {
             MODE_CG => {
                 if self.gallery.is_none() {
                     self.gallery = Gallery::open(ctx);
@@ -302,7 +346,7 @@ impl Museum {
                 return Some(Hit::Back);
             }
         }
-        if self.mode == MODE_CG {
+        if self.mode() == MODE_CG {
             return self.gallery.as_ref()?.hit(x, y).map(Hit::Gallery);
         }
         self.room.as_ref()?.hit(x, y).map(Hit::Room)
@@ -382,7 +426,7 @@ impl Museum {
             Some(Hit::Room(id)) => Some(id),
             _ => None,
         };
-        if self.mode == MODE_CG {
+        if self.mode() == MODE_CG {
             if let Some(g) = &self.gallery {
                 g.draw(
                     canvas,
@@ -392,7 +436,11 @@ impl Museum {
                     }),
                 );
             }
-        } else if let Some(Some(look)) = self.looks.get(self.mode) {
+        } else if let (false, Some(Some(look))) = (
+            // The scene page draws its base itself, frame by frame.
+            self.mode() == MODE_SCENE && self.room.is_some(),
+            self.looks.get(self.mode),
+        ) {
             if let Some(b) = &look.base {
                 blit(canvas, b, 0, 0, 255);
             }
@@ -440,6 +488,13 @@ impl Screen for Museum {
                     button::play(ctx, SysSound::Check);
                 }
                 self.hover = at;
+                if let Some(r) = &mut self.room {
+                    let room = match at {
+                        Some(Hit::Room(id)) => Some(id),
+                        _ => None,
+                    };
+                    r.pointer(ctx, x, y, room);
+                }
             }
             Input::Down(x, y) => {
                 self.pointer = (x, y);
@@ -455,6 +510,9 @@ impl Screen for Museum {
             Input::Up(x, y) => {
                 self.hover = self.hit_at(x, y);
                 self.held = false;
+                if let Some(r) = &mut self.room {
+                    r.release(ctx);
+                }
             }
             Input::Wheel(d) => {
                 // Read: the museum passes the wheel on only for the CG
@@ -465,6 +523,12 @@ impl Screen for Museum {
                     r.wheel(ctx, x, y, d);
                 }
             }
+            Input::RightDown(..)
+            | Input::RightUp(..)
+            | Input::MiddleDown(..)
+            | Input::MiddleUp(..)
+                if self.room.as_mut().is_some_and(|r| r.button(ctx, ev)) => {}
+            Input::Key(k) if self.room.as_mut().is_some_and(|r| r.key(ctx, k)) => {}
             Input::RightDown(..) | Input::Key(KeyCode::Tab) => {
                 if self.room.as_mut().is_some_and(|r| r.back(ctx)) {
                     self.check_finished(ctx);
@@ -474,6 +538,16 @@ impl Screen for Museum {
             }
             _ => {}
         }
+    }
+
+    fn text(&mut self, ctx: &mut ScreenCtx, text: &str) {
+        if let Some(r) = &mut self.room {
+            r.text(ctx, text);
+        }
+    }
+
+    fn text_area(&self) -> Option<(i32, i32, i32, i32)> {
+        self.room.as_ref()?.text_area()
     }
 
     fn draw(&self, ctx: &DrawCtx, canvas: &mut Canvas) {
@@ -590,6 +664,22 @@ mod tests {
     }
 
     #[test]
+    fn the_2012_engine_has_no_bgv_mode() {
+        let mut r = rig(-1);
+        let mut script = r.vm.script().clone();
+        script.version = (2, 0);
+        let globals = r.vm.globals.clone();
+        r.vm = bsxx_vm::Vm::new(script).unwrap();
+        r.vm.globals = globals;
+        let mut ctx = r.ctx();
+        let mut m = Museum::open(&mut ctx).unwrap();
+        click(&mut m, &mut ctx, 12, 2);
+        assert_eq!(m.mode(), MODE_CG);
+        click(&mut m, &mut ctx, 22, 2);
+        assert_eq!(m.mode(), MODE_SCENE);
+    }
+
+    #[test]
     fn the_way_back_closes_and_so_do_right_click_and_tab() {
         let mut r = rig(-1);
         let mut ctx = r.ctx();
@@ -604,6 +694,46 @@ mod tests {
             ctx.take_request(),
             Some(ScreenStep::Close(ScreenResult::Resume))
         ));
+    }
+
+    #[test]
+    fn the_scene_page_shows_the_frames_of_its_scenes_only() {
+        let cfg = "[museum phase]\nmode state = @museum_state\n\
+            mode3 = m3, 4, 0, 50\nmode3 state = 0x8\n\
+            [museum phase - scene]\nbase = frames\n\
+            page icon0 = m0, 3, 0, 30\nthumb0 pos = 0, 0\nthumb1 pos = 20, 0\n";
+        let mut vm = vm_after(&[msg("x")], &["@museum_state"]);
+        vm.globals[0] = 0x8;
+        let mut r = Rig::new(vm, cfg, (100, 60));
+        r.options.museum.mode = MODE_SCENE;
+        r.assets.add("m0", strip_pic(10, 5, 3));
+        r.assets.add("m3", strip_pic(10, 5, 4));
+        // A frame for each of the two slots; the page has one scene.
+        let mut base = Picture::solid(10, 10, [0, 0, 200, 255]);
+        let mut second = base.parts[0].clone();
+        second.x = 20;
+        base.parts.push(second);
+        r.assets.add("frames", base);
+        r.assets
+            .files
+            .insert("scene.dat".into(), b"0,0,S1,,p,l\n".to_vec());
+        let mut ctx = r.ctx();
+        let m = Museum::open(&mut ctx).unwrap();
+        assert_eq!(m.mode(), MODE_SCENE);
+        let options = ctx.options.clone();
+        let dctx = DrawCtx {
+            now_ms: FADE_MS,
+            size: (100, 60),
+            cfg: None,
+            ui: None,
+            options: &options,
+            vm: &*ctx.vm,
+        };
+        let mut canvas = Canvas::new(100, 60);
+        m.draw(&dctx, &mut canvas);
+        let alpha = |x: usize| canvas.rgba[(5 * 100 + x) * 4 + 3];
+        assert!(alpha(5) > 200);
+        assert_eq!(alpha(25), 0);
     }
 
     #[test]

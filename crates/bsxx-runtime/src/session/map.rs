@@ -145,7 +145,7 @@ impl Session {
             self.game_cfg(),
             (self.config.width, self.config.height),
         );
-        let scene = self.snapshot_final();
+        let scene = self.thumbnail_scene();
         let thumbnail = crate::screens::saveload::make_thumbnail(&scene, size);
         self.slot_request(crate::screens::SlotRequest::Save { slot: 0, thumbnail });
     }
@@ -266,12 +266,12 @@ impl Session {
                     None
                 }
             },
-            // Script 3.1 (the 2014 and 2016 programs) takes a name that the
+            // Script 3.1 and older (the programs up to 2016) takes a name that the
             // cfg lacks as value 0 with two frames, and says nothing. The
             // 2018 program (3.2) reads through a null string there and the
             // 2020 program and later (3.2 for 館, 3.3) report an error and
             // do not make the button.
-            (None, true) if self.vm.script().minor >= 2 => {
+            (None, true) if self.vm.script().version >= (3, 2) => {
                 self.report(format!("button object {name:?} is not in bsxx.cfg"));
                 None
             }

@@ -434,6 +434,9 @@ fn flat(pic: &Picture, size: (u32, u32)) -> Canvas {
 /// The UI mode a slot saved during the plain map phase stores (Read).
 pub const UI_MODE_PLAIN_MAP: u32 = 7;
 
+/// The UI mode of a slot saved while a custom state is open (Read).
+pub const UI_MODE_STATE: u32 = 10;
+
 impl Session {
     /// Whether the plain map phase is running.
     pub fn plain_map_active(&self) -> bool {
@@ -866,7 +869,7 @@ impl Session {
             self.game_cfg(),
             (self.config.width, self.config.height),
         );
-        let scene = self.snapshot_final();
+        let scene = self.thumbnail_scene();
         let thumbnail = crate::screens::saveload::make_thumbnail(&scene, size);
         match self.quick_save(thumbnail) {
             Ok(()) => true,

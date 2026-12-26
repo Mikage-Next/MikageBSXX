@@ -21,20 +21,25 @@ pub mod draw;
 pub mod dress;
 pub mod freesight;
 pub mod museum;
+mod rootselect;
 pub mod saveload;
 pub mod scene;
+pub mod stage;
 pub mod status;
 #[cfg(test)]
 pub(crate) mod testkit;
 pub mod title;
-pub mod view;
+mod view;
 
 use crate::clock::Rng;
 use crate::compose::Canvas;
+use crate::lua::screens::{StateScreen, StatusScript};
+use crate::lua::{LuaCtx, LuaHost};
 use crate::picture::Assets;
 use crate::session::Options;
 use crate::windows::Windows;
 use bsxx_format::cfg::Config;
+use bsxx_format::datadb::DataDb;
 use bsxx_vm::Vm;
 
 /// A key a screen may care about.
@@ -62,6 +67,12 @@ pub enum Input {
     Up(i32, i32),
     /// The right button went down.
     RightDown(i32, i32),
+    /// The middle button (the wheel) went down.
+    MiddleDown(i32, i32),
+    /// The middle button came up.
+    MiddleUp(i32, i32),
+    /// The right button came up.
+    RightUp(i32, i32),
     Key(KeyCode),
     Wheel(i32),
 }
@@ -117,9 +128,24 @@ pub struct ScreenCtx<'a> {
     pub vm: &'a mut Vm,
     /// What the session knows about the save slots (read-only here).
     pub slots: SlotsView,
+    /// The Lua side, when the game has one.
+    pub lua: Option<LuaPart<'a>>,
     request: Option<ScreenStep>,
     notes: Vec<String>,
     slot_request: Option<SlotRequest>,
+}
+
+/// What a screen needs to call into Lua besides what the context holds.
+pub struct LuaPart<'a> {
+    pub host: &'a mut LuaHost,
+    /// The data tables.
+    pub db: &'a mut DataDb,
+    /// The achievements unlocked so far.
+    pub unlocked: &'a [String],
+    /// Where the pointer is, -1 when unknown.
+    pub pointer: (i32, i32),
+    /// The left button is held.
+    pub mouse_down: bool,
 }
 
 /// The slot-related state of the session that a data screen shows.
@@ -168,10 +194,35 @@ impl<'a> ScreenCtx<'a> {
             rng,
             vm,
             slots: SlotsView::default(),
+            lua: None,
             request: None,
             notes: Vec::new(),
             slot_request: None,
         }
+    }
+
+    /// Runs `f` with the Lua state and what its functions use; `None`
+    /// without a Lua state.
+    pub(crate) fn with_lua<R>(
+        &mut self,
+        f: impl FnOnce(&mut LuaHost, &mut LuaCtx) -> R,
+    ) -> Option<R> {
+        let part = self.lua.as_mut()?;
+        let mut ctx = LuaCtx {
+            now_ms: self.now_ms,
+            size: self.size,
+            assets: &mut *self.assets,
+            cfg: self.cfg,
+            vm: &mut *self.vm,
+            db: &mut *part.db,
+            options: &mut *self.options,
+            sound: self.sound.as_deref_mut(),
+            ui: self.ui,
+            rng: &mut *self.rng,
+            mouse_down: part.mouse_down,
+            unlocked: part.unlocked,
+        };
+        Some(f(part.host, &mut ctx))
     }
 
     /// Reports something the screen does not support; the session shows it
@@ -229,12 +280,29 @@ pub trait Screen {
         let _ = scene;
     }
 
+    /// Called after `opened` when the picture for the thumbnail of a save
+    /// slot differs from what is shown.
+    fn thumbnail_from(&mut self, scene: &Canvas) {
+        let _ = scene;
+    }
+
     /// One frame of the clock. Returns what the screen wants next.
     fn frame(&mut self, ctx: &mut ScreenCtx) -> ScreenStep;
 
     /// An input event. Ask for a close or a push with `ctx.close` and
     /// `ctx.push`.
     fn input(&mut self, ctx: &mut ScreenCtx, ev: Input);
+
+    /// Text the input method committed.
+    fn text(&mut self, ctx: &mut ScreenCtx, text: &str) {
+        let _ = (ctx, text);
+    }
+
+    /// Where typed text goes (x, y, width, height), when the screen takes
+    /// text now.
+    fn text_area(&self) -> Option<(i32, i32, i32, i32)> {
+        None
+    }
 
     /// Draws over the canvas, which holds the scene. A screen that covers
     /// everything may paint over the scene first.
@@ -244,6 +312,17 @@ pub trait Screen {
     /// default is the same as `draw`.
     fn draw_below(&self, ctx: &DrawCtx, canvas: &mut Canvas) {
         self.draw(ctx, canvas);
+    }
+
+    /// The picture that stays on the screen once this screen has closed,
+    /// until the script commits another; `None` for the scene as it was.
+    fn leftover(&mut self) -> Option<Canvas> {
+        None
+    }
+
+    /// The script name of a custom state; a slot saved over it keeps it.
+    fn custom_state(&self) -> Option<&str> {
+        None
     }
 
     /// Centres of the clickable buttons, in the screen's own order. Only
@@ -264,6 +343,9 @@ pub fn saveload_screen(ctx: &mut ScreenCtx) -> Option<Box<dyn Screen>> {
 /// screen (the argument after a comma, a page, is ignored, as the original
 /// does for these two). The argument of `open` is the screen's name (Read).
 pub fn open_for(cmd: &str, ctx: &mut ScreenCtx) -> Option<Box<dyn Screen>> {
+    if let Some(name) = state_name(cmd) {
+        return StateScreen::open(ctx, name).map(|s| Box::new(s) as Box<dyn Screen>);
+    }
     let lower = cmd.trim().to_lowercase();
     let mut words = lower.split_whitespace();
     let first = words.next()?;
@@ -278,11 +360,34 @@ pub fn open_for(cmd: &str, ctx: &mut ScreenCtx) -> Option<Box<dyn Screen>> {
         "config" => config::open_screen(ctx),
         "backlog" => backlog::Backlog::open(ctx).map(|b| Box::new(b) as Box<dyn Screen>),
         "dress" => dress::DressScreen::open(ctx).map(|d| Box::new(d) as Box<dyn Screen>),
-        "status" => status::StatusScreen::open(ctx).map(|s| Box::new(s) as Box<dyn Screen>),
+        "status" => open_status(ctx),
         "freesight" => freesight::FreeSight::open(ctx).map(|s| Box::new(s) as Box<dyn Screen>),
         "museum" => museum::Museum::open(ctx).map(|m| Box::new(m) as Box<dyn Screen>),
         "save" if first == "open" => Some(saveload::open(saveload::SaveLoadKind::Save, ctx)),
         "load" if first == "open" => Some(saveload::open(saveload::SaveLoadKind::Load, ctx)),
         _ => None,
+    }
+}
+
+/// The name of `state <name>`; the word in any case (Read).
+pub(crate) fn state_name(cmd: &str) -> Option<&str> {
+    let cmd = cmd.trim();
+    let word = cmd.get(..6)?;
+    let name = cmd[6..].trim();
+    (word.eq_ignore_ascii_case("state ") && !name.is_empty()).then_some(name)
+}
+
+/// The status screen: the script's when `[status screen] script name` names
+/// one, else the one of the layout file.
+fn open_status(ctx: &mut ScreenCtx) -> Option<Box<dyn Screen>> {
+    let script = ctx
+        .cfg
+        .and_then(|c| c.get("status screen", "script name"))
+        .map(|n| n.trim().to_string());
+    match script {
+        Some(name) if ctx.lua.is_some() => {
+            StatusScript::open(ctx, &name).map(|s| Box::new(s) as Box<dyn Screen>)
+        }
+        _ => status::StatusScreen::open(ctx).map(|s| Box::new(s) as Box<dyn Screen>),
     }
 }

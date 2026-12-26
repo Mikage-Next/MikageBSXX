@@ -173,14 +173,16 @@ impl Session {
             // Read: the text after the name is read like `wcstol` and a
             // negative number is 0.
             let rest = cmd["ActionType".len()..].trim_start_matches([' ', '\t', ',']);
-            let end = rest
-                .char_indices()
-                .find(|&(i, c)| !(c.is_ascii_digit() || (i == 0 && (c == '-' || c == '+'))))
-                .map_or(rest.len(), |(i, _)| i);
-            self.action_level = rest[..end]
-                .parse::<i64>()
-                .unwrap_or(0)
-                .clamp(0, u32::MAX as i64) as u32;
+            self.action_level = parse_leading_int(rest).clamp(0, u32::MAX as i64) as u32;
+            return true;
+        }
+        if let Some(rest) = lower.strip_prefix("sync ") {
+            // Read: fewer than two messages count as two.
+            let n = parse_leading_int(rest).clamp(2, i32::MAX as i64) as i32;
+            self.sync = (n as u8, n - 1);
+            return true;
+        }
+        if self.engine_command(cmd, &lower) {
             return true;
         }
         if lower == "random bg" {
@@ -189,6 +191,13 @@ impl Session {
         }
         if lower.starts_with("random ") {
             self.random_command(&cmd[7..]);
+            return true;
+        }
+        if lower.starts_with("color adjustment") {
+            // Read: a character picture takes the colour when it is built or
+            // blinks, so the ones on the screen keep theirs until then.
+            let rest = cmd["color adjustment".len()..].trim_start_matches([' ', '\t']);
+            self.colour.command(rest);
             return true;
         }
         if lower == "store flags" {
@@ -218,6 +227,163 @@ impl Session {
             return true;
         }
         false
+    }
+
+    /// Commands of the engine's table that none of the games checked calls
+    /// (Read).
+    fn engine_command(&mut self, cmd: &str, lower: &str) -> bool {
+        let (name, rest) = cmd.split_at(cmd.find([' ', '\t']).unwrap_or(cmd.len()));
+        let rest = rest.trim_start_matches([' ', '\t']);
+        match name.to_ascii_lowercase().as_str() {
+            "pan" => self.pan_command(rest),
+            "movie" if !rest.is_empty() => self.play_movie(rest),
+            "pcall" if !rest.is_empty() => self.pcall_command(rest),
+            "pts" => self.pts_command(rest),
+            _ if lower == "forced layeraction" => self.action_level = 1,
+            _ if lower == "finish custom anime" => {
+                let ids: Vec<u64> = self.layers.slots.iter().map(|s| s.id).collect();
+                for id in ids {
+                    if self.tasks.has_script(id) {
+                        self.tasks.finish_slot(&mut self.layers, id);
+                    }
+                }
+            }
+            _ if lower.starts_with("get object count") => {
+                let var = &cmd["get object count".len()..];
+                let count = self.layers.len() as i32;
+                if !self.set_var_named(var, count) {
+                    self.report(format!("get object count: no variable {:?}", var.trim()));
+                }
+            }
+            _ if lower.starts_with("clear object") => {
+                // The layers from the given number on go; layer 0 never does.
+                let text = &cmd["clear object".len()..];
+                match crate::expr::value(&self.vm, &self.db, text) {
+                    Some(n) if n >= 1 => {
+                        while self.layers.len() > n as usize {
+                            self.free_slot(self.layers.len() - 1);
+                        }
+                    }
+                    Some(_) => {}
+                    None => self.report(format!("clear object: {:?}", text.trim())),
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// `pan L01` and `pan R01` put the voices of character 01 on the left or
+    /// right, `pan off` puts all back.
+    fn pan_command(&mut self, rest: &str) {
+        if rest.eq_ignore_ascii_case("off") {
+            self.pans.clear();
+            if let Some(side) = &mut self.sound {
+                side.sound.clear_voice_pans();
+            }
+            return;
+        }
+        let c: Vec<char> = rest.chars().take(3).collect();
+        let [side @ ('L' | 'R'), a, b] = c[..] else {
+            self.report(format!("pan: {rest:?} is out of range"));
+            return;
+        };
+        if !a.is_ascii_digit() || !b.is_ascii_digit() {
+            self.report(format!("pan: {rest:?} is out of range"));
+            return;
+        }
+        let key = [a as u16, b as u16];
+        self.pans.retain(|(k, _)| *k != key);
+        self.pans.push((key, if side == 'L' { -1.0 } else { 1.0 }));
+        self.pans.sort_by_key(|(k, _)| *k);
+        self.push_pans();
+    }
+
+    /// Gives the pan settings to the sound side, unless `[system] disable
+    /// pan` is set.
+    pub(crate) fn push_pans(&mut self) {
+        let off = self
+            .game_cfg()
+            .and_then(|c| c.get("system", "disable pan"))
+            .is_some_and(|v| parse_leading_int(v) != 0);
+        let Some(side) = &mut self.sound else { return };
+        side.sound.clear_voice_pans();
+        if !off {
+            for (k, pan) in &self.pans {
+                let key = i32::from(k[0]) | i32::from(k[1]) << 16;
+                side.sound.set_voice_pan(key, *pan);
+            }
+        }
+    }
+
+    /// The variables `[pcall parameter]` lists for a label.
+    fn pcall_vars(&self, label: &str) -> Vec<String> {
+        self.game_cfg()
+            .and_then(|c| c.get("pcall parameter", label))
+            .map(|v| v.split(',').map(|n| n.trim().to_string()).collect())
+            .unwrap_or_default()
+    }
+
+    fn call_label(&mut self, label: &str) -> bool {
+        let done = self.vm.call_named(label);
+        match &done {
+            Ok(true) => {}
+            Ok(false) => self.report(format!("no label {label:?} to call")),
+            Err(e) => self.report(format!("call of {label:?}: {e}")),
+        }
+        matches!(done, Ok(true))
+    }
+
+    /// `pcall LABEL a, b`: calls a label of the script with the values of
+    /// the expressions in the variables the settings list for it. One
+    /// without an expression becomes the smallest number.
+    fn pcall_command(&mut self, rest: &str) {
+        let (label, args) = rest.split_at(rest.find([' ', '\t']).unwrap_or(rest.len()));
+        let args = args.trim();
+        let mut args = args.split(',').filter(|_| !args.is_empty());
+        if !self.call_label(label) {
+            return;
+        }
+        for var in self.pcall_vars(label) {
+            let value = args
+                .next()
+                .and_then(|t| crate::expr::value(&self.vm, &self.db, t))
+                .unwrap_or(i32::MIN);
+            if !self.set_var_named(&var, value) {
+                self.report(format!("pcall: no variable {var:?}"));
+            }
+        }
+    }
+
+    /// `pts` and eight pairs of characters: calls `favo_report` with one
+    /// number for each pair, a sign and a digit from 0 to 5 (`/` in place
+    /// of the sign: the smallest number).
+    fn pts_command(&mut self, rest: &str) {
+        const LABEL: &str = "favo_report";
+        let c: Vec<char> = rest.chars().collect();
+        if c.len() != 16 {
+            self.report(format!("pts: {rest:?} does not have eight pairs"));
+            return;
+        }
+        if !self.call_label(LABEL) {
+            return;
+        }
+        let vars = self.pcall_vars(LABEL);
+        if vars.len() != 8 {
+            self.report("pts: [pcall parameter] does not list eight variables".to_string());
+            return;
+        }
+        for (var, p) in vars.iter().zip(c.chunks(2)) {
+            let n = p[1].to_digit(10).filter(|&n| n < 6).unwrap_or(0) as i32;
+            let value = match p[0] {
+                '/' => i32::MIN,
+                '-' => -n,
+                _ => n,
+            };
+            if !self.set_var_named(var, value) {
+                self.report(format!("pts: no variable {var:?}"));
+            }
+        }
     }
 
     /// `system "auto save"`: the screen as it will be shown goes into slot 0.
@@ -344,7 +510,7 @@ impl Session {
         let rest = rest.trim_start_matches([' ', '\t', ',']);
         let (var, kind) = rest.split_once(',').unwrap_or((rest, ""));
         let (var, kind) = (var.trim(), kind.trim().to_ascii_lowercase());
-        self.sync_museum_flags();
+        self.seen_lists();
         let value = match kind.as_str() {
             "cg" => self.cg_percent(),
             "scene" => self.scene_percent(),
@@ -373,27 +539,12 @@ impl Session {
         }
     }
 
-    /// The names `random bg` picks from: every picture name that the whole
-    /// of `[main window] bg signature` (a regular expression) matches, in
-    /// the order of the engine's name table (Read: the engine goes through
-    /// the table of the graphics archives once, at start-up).
+    /// The names `random bg` picks from (see
+    /// [`crate::screens::stage::background_names`]).
     fn bg_names(&mut self) -> &[String] {
         if self.bg_list.is_none() {
-            let sig = self
-                .game_cfg()
-                .and_then(|c| c.get("main window", "bg signature"))
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty());
-            let re = sig.as_deref().and_then(crate::regex::Regex::new);
-            let list = match re {
-                Some(re) => self
-                    .assets
-                    .picture_names()
-                    .into_iter()
-                    .filter(|n| re.is_match(n))
-                    .collect(),
-                None => Vec::new(),
-            };
+            let cfg = self.game_cfg.as_ref();
+            let list = crate::screens::stage::background_names(self.assets.as_mut(), cfg);
             self.bg_list = Some(list);
         }
         self.bg_list.as_deref().unwrap_or(&[])
@@ -421,7 +572,7 @@ impl Session {
     /// yet shows its name in the notice window and gets its flag set (the
     /// flags are the "unlock" list of `common.dat`, see docs/saves.md);
     /// one that is unlocked, or an id that is not there, does nothing.
-    fn unlock_achievement(&mut self, id: &str) {
+    pub(super) fn unlock_achievement(&mut self, id: &str) {
         let id = id.trim();
         let Some(name) = self.achievement_name(id) else {
             return;
@@ -430,25 +581,54 @@ impl Session {
             return;
         }
         self.achievements.push(id.to_string());
+        // Read: only with the master effect switch on.
+        if self.options.effects & crate::screens::config::FX_ALL != 0 {
+            if let Some(n) = &mut self.notices {
+                n.add(self.ui.as_ref().map(|u| u.fonts()), &name, self.now_ms);
+            }
+        }
         self.events.push(Event::Achievement {
             id: id.to_string(),
             name,
         });
     }
 
+    /// Moves the notice windows on; each plays a sound when it has faded in.
+    pub(super) fn notice_step(&mut self) {
+        let Some(n) = &mut self.notices else { return };
+        for _ in 0..n.step(self.ui.as_ref().map(|u| u.fonts()), self.now_ms) {
+            self.play_sys("achievement");
+        }
+    }
+
     /// The achievement database as a tree, `None` when the game has none
     /// (`[main window] achievement db` missing or not loadable).
     fn achievement_db(&mut self) -> Option<bsxx_format::layout::Value> {
+        let data = self.achievement_file()?;
+        bsxx_format::layout::parse(&replace_bool_words(&data, b"1", b"0")).ok()
+    }
+
+    /// The entries of the achievement database as the scripts see them, with
+    /// its truth words kept apart from numbers.
+    pub(super) fn achievement_entries(&mut self) -> Vec<(String, bsxx_format::layout::Value)> {
+        let quoted = |m: &str| format!("\"{m}\"").into_bytes();
+        let yes = quoted(crate::lua::TRUE_MARK);
+        let no = quoted(crate::lua::FALSE_MARK);
+        self.achievement_file()
+            .and_then(|d| bsxx_format::layout::parse(&replace_bool_words(&d, &yes, &no)).ok())
+            .and_then(|root| Some(root.as_map()?.to_vec()))
+            .unwrap_or_default()
+    }
+
+    fn achievement_file(&mut self) -> Option<Vec<u8>> {
         let key = self
             .game_cfg()?
             .get("main window", "achievement db")?
             .trim()
             .to_string();
-        let data = self
-            .assets
+        self.assets
             .script(&key)
-            .or_else(|| self.assets.script(&format!("{key}.db")))?;
-        bsxx_format::layout::parse(&bool_words_to_numbers(&data)).ok()
+            .or_else(|| self.assets.script(&format!("{key}.db")))
     }
 
     /// The BGM selector table: mode 0 name to mode 1 name, from the db
@@ -528,6 +708,29 @@ impl Session {
             .and_then(|root| Some(root.as_map()?.iter().map(|(k, _)| k.clone()).collect()));
     }
 
+    /// Reads the data tables named by `[main window] db name`, once at
+    /// start-up.
+    pub(super) fn load_data_db(&mut self) {
+        let Some(name) = self
+            .game_cfg()
+            .and_then(|c| c.get("main window", "db name"))
+            .map(|n| n.trim().to_string())
+        else {
+            return;
+        };
+        let Some(list) = self.assets.script(&name) else {
+            self.report(format!("data tables: no {name}"));
+            return;
+        };
+        let assets = &mut self.assets;
+        let db = bsxx_format::layout::parse(&list)
+            .and_then(|l| bsxx_format::datadb::DataDb::load(&l, |n| assets.script(n)));
+        match db {
+            Ok(db) => self.db = db,
+            Err(e) => self.report(format!("data tables: {e}")),
+        }
+    }
+
     /// The ids of the database entries in file order; `None` when the game
     /// has no achievement database.
     pub fn achievement_ids(&self) -> Option<&[String]> {
@@ -548,19 +751,12 @@ impl Session {
 
     pub(super) fn cg_percent(&mut self) -> Option<u32> {
         let d = bsxx_format::cgdat::CgDat::parse(&self.assets.file("cg.dat")?).ok()?;
-        let seen =
-            crate::screens::cg::merged_seen(&d, &self.options.cg_seen, &self.options.cg_seen_names);
-        Some(d.percent(&seen))
+        Some(d.percent(&self.options.cg_seen))
     }
 
     pub(super) fn scene_percent(&mut self) -> Option<u32> {
         let d = bsxx_format::scenedat::SceneDat::parse(&self.assets.file("scene.dat")?).ok()?;
-        let seen = crate::screens::scene::merged_seen(
-            &d,
-            &self.options.scene_seen,
-            &self.options.scene_seen_names,
-        );
-        Some(d.percent(&seen))
+        Some(d.percent(&self.options.scene_seen))
     }
 
     /// `set scene A3`.
@@ -596,6 +792,11 @@ impl Session {
             ui.gauge_finish();
         }
         self.view = View::default();
+        self.lua.windows.hide_all();
+        if let Some(h) = &mut self.lua.host {
+            h.state.sys_button = true;
+        }
+        self.db.reset_private();
         if let Some(side) = &mut self.sound {
             side.sound.reset();
         }
@@ -636,9 +837,9 @@ fn parse_leading_int(s: &str) -> i64 {
 }
 
 /// The databases write truth values as the bare words `TRUE` and `FALSE`,
-/// which the brace reader does not know: outside of quotes they become 1
-/// and 0.
-fn bool_words_to_numbers(data: &[u8]) -> Vec<u8> {
+/// which the brace reader does not know: outside of quotes they become
+/// `yes` and `no`.
+fn replace_bool_words(data: &[u8], yes: &[u8], no: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len());
     let mut quote = None;
     let mut i = 0;
@@ -668,12 +869,12 @@ fn bool_words_to_numbers(data: &[u8]) -> Vec<u8> {
                         && (i == 0 || !(data[i - 1].is_ascii_alphanumeric() || data[i - 1] == b'_'))
                 };
                 if word(b"true") {
-                    out.push(b'1');
+                    out.extend_from_slice(yes);
                     i += 4;
                     continue;
                 }
                 if word(b"false") {
-                    out.push(b'0');
+                    out.extend_from_slice(no);
                     i += 5;
                     continue;
                 }

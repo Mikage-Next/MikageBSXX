@@ -14,6 +14,8 @@ pub struct Loaded {
     pub size: (u32, u32),
     /// The window title (the game folder's name).
     pub title: String,
+    /// The hash of the script its saves carry.
+    pub hash: [u8; 32],
 }
 
 /// The game's own screen size ([main window] of bsxx.cfg), else 800x600.
@@ -39,7 +41,7 @@ pub fn is_game(path: &Path) -> bool {
     if path.is_file() {
         return path
             .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("iso"));
+            .is_some_and(|e| e.eq_ignore_ascii_case("iso") || e.eq_ignore_ascii_case("mdf"));
     }
     let has_dat = |d: &Path| {
         std::fs::read_dir(d).is_ok_and(|rd| {
@@ -72,6 +74,13 @@ pub fn is_game(path: &Path) -> bool {
     marker && sub
 }
 
+/// The hash the saves of the game at `path` carry.
+pub fn save_hash(path: &Path) -> Option<[u8; 32]> {
+    let (files, _) = game::resolve(path).ok()?;
+    let script = script::Script::parse(files.read("bsxx.dat").ok()?).ok()?;
+    Some(script.save_hash())
+}
+
 /// Opens the game at `path` (a folder or an `.iso`). `user_font` is a font
 /// file that goes before every other face. The session's sound is not
 /// captured yet; the caller does that once it has an output device.
@@ -90,6 +99,7 @@ pub fn open(path: &Path, user_font: Option<&Path>) -> Result<Loaded, String> {
         .collect();
     let lang = font::probe(messages.iter().map(String::as_str));
     eprintln!("text language: {lang:?}");
+    let hash = script.save_hash();
     let vm = bsxx_vm::Vm::new(script).map_err(|e| e.to_string())?;
     let size = game_size(&files);
 
@@ -150,7 +160,7 @@ pub fn open(path: &Path, user_font: Option<&Path>) -> Result<Loaded, String> {
         o.voice_volume = 0.5;
         o.bgv_volume = 0.5;
     }
-    match saves::save_dir(path, data_dir.as_deref()) {
+    match saves::save_dir(path, data_dir.as_deref(), &hash) {
         Ok(dir) => {
             if let Ok(data) = std::fs::read(dir.join("common.dat")) {
                 let loaded = session
@@ -174,5 +184,28 @@ pub fn open(path: &Path, user_font: Option<&Path>) -> Result<Loaded, String> {
         session,
         size,
         title: saves::game_name(path),
+        hash,
     })
+}
+
+/// Goes straight to a saved slot: the game starts as usual, unseen, until
+/// its first screen is up, and then loads the file as its load screen would.
+pub fn go_to_slot(session: &mut Session, file: &str) -> Result<(), String> {
+    const STEP_MS: u64 = 16;
+    const LIMIT_MS: u64 = 120_000;
+    let mut passed = 0;
+    while !session.screen_open() && !session.has_quit() && passed < LIMIT_MS {
+        session.advance(STEP_MS).map_err(|e| e.to_string())?;
+        passed += STEP_MS;
+        // Clicks end the logos and the warnings.
+        if passed % (STEP_MS * 12) == 0 && !session.screen_open() {
+            session.left_down(0, 0);
+            session.left_up(0, 0);
+        }
+        drop(session.take_events());
+    }
+    session.load_slot_file(file).map_err(|e| e.to_string())?;
+    drop(session.take_events());
+    drop(session.take_audio());
+    Ok(())
 }

@@ -11,7 +11,8 @@ What `bsxx-format` reads. "How sure" says where each part comes from:
 | Part | How sure |
 | --- | --- |
 | Header, version 3, folder tree with `>` and `<` entries | Game (館) |
-| Versions 1 and 2 | Public |
+| Version 2 | Game (学園3, 三射面談, しりこん☆まじっく: `sesys.bsa`) |
+| Version 1 | Public |
 | Shift-JIS names | Public (館 uses ASCII names only) |
 
 The header is 16 bytes: `BSAr`, u16 `0x63`, u16 version at 8, u16 entry count at 0xA, u32 index offset at 0xC. Version 1 and 2 entries are 0x28 bytes (the 2023 exe's version 2 index class is the base of its version 1 class; 三射面談 ships a version 2 `sesys.bsa`) (0x20-byte name, u32 offset, u32 size). Version 3 uses 12-byte entries (u32 name offset into the name block after the index, u32 offset, u32 size). A name starting with `>` opens a folder; `<` closes it.
@@ -31,9 +32,9 @@ The header is 16 bytes: `BSAr`, u16 `0x63`, u16 version at 8, u16 entry count at
 | Composition as a frame of a composition: a child at the origin, its frames drawn in place | Exe (2023) and game (三射面談) |
 | Composition header fields 0x12 to 0x1F | Not known |
 
-Header fields are listed at the top of `bsg.rs`. Rows are bottom-up. Compressed pictures pack each channel on its own: run-length (signed count bytes), or LZ with a control byte followed by a delta pass. The x and y offsets place the picture on its canvas.
+Header fields are listed at the top of `bsg.rs`. Rows are bottom-up. Compressed pictures pack each channel on its own: run-length (signed count bytes), or LZ with a control byte followed by a delta pass. The x and y offsets place the picture on its canvas. The engine also reads plain Windows bitmaps of 8, 24 or 32 bits a pixel (Read in the 2012 program; TJSLG has one).
 
-## BSXScript 3.x (`script.rs`)
+## BSXScript 2.0 and 3.x (`script.rs`)
 
 | Part | How sure |
 | --- | --- |
@@ -45,6 +46,7 @@ Header fields are listed at the top of `bsg.rs`. Rows are bottom-up. Compressed 
 | Entries after the header (count at 0x28) | Register aliases: u16 id, u16 kind, u32 index; kind 0x103 is a `#` variable (ids 0, 1, 2, 10, 1000, 100 to 104 seen in two games, mapped to `#` variables 0 to 9). The engine reads ids 0 and 1 for the info record of a save slot. Other kinds not known |
 | Operands and opcodes | Exe, see [vm.md](vm.md) |
 | Version 3.0 | Public |
+| Version 2.0: header fields, tables and entries | Exe (2012, see [builds/engine-2012.md](builds/engine-2012.md)) and the header of the script of 特別授業3SLG, whose tables add up to the file size |
 
 The script is one file, `bsxx.dat`, next to the archives. The engine accepts only its own script version, and also a file with every byte inverted. Header fields are listed at the top of `script.rs`. Each header table is (list offset, list size, block offset, block size):
 
@@ -60,6 +62,8 @@ The script is one file, `bsxx.dat`, next to the archives. The engine accepts onl
 
 The u32 at 0x18 is the number of choice flags and the u32 at 0x34 the number of messages (one read flag each); both size arrays in the [save files](saves.md). The u32 fields at 0x1C, 0x20 and 0x24 are the entry counts of tables 2, 3 and 4. Strings are zero-terminated UTF-16LE; a table's list holds u32 offsets, in UTF-16 units, into its block. The engine ignores the block size (Read), so a size past the end of the file is cut to the data. The message instruction (0x1D) carries a kind byte, a message index and, for kinds 1 to 3, a name index.
 
+Version 2.0 has no float variables, so the count at 0x24 and table 4 are not in its header and later fields sit earlier: entry count at 0x24, code at 0x28, message count at 0x30, tables 0 to 3, 5 and 6 from 0x34, entries from 0x94. The byte code is the same. (Read)
+
 Opcodes are described in [vm.md](vm.md).
 
 ## Disc images (`iso.rs`)
@@ -69,6 +73,7 @@ Opcodes are described in [vm.md](vm.md).
 | ISO 9660 tree, Joliet names preferred, primary volume otherwise | Game (キョウセイ支配) |
 | UDF tree (anchor at sector 256, partition and logical volume descriptors, file set, file entries, short, long and embedded data, 8-bit and UCS-2 names), used when there is no Joliet volume and the volume recognition sequence has NSR02 or NSR03 | Public |
 | Files in several extents | Public |
+| Images of whole raw sectors: 2352 bytes each, or 2448 with subchannel data, mode 1 or 2 (an `.mdf`, some `.iso` files) | Public |
 | Interleaved files | Not read (error) |
 | UDF metadata and virtual partitions | Not read (error) |
 
@@ -104,7 +109,7 @@ Sound is Ogg Vorbis, stored uncompressed inside the archives (the engine reads t
 | `.link` files | Game (all eleven); read by `bsxx_format::link` |
 | Keyframe tags and the lenient parse (stops at the first error, case-free names) | Read (the runtime uses it) |
 | How keyframes are tweened | Read (in the runtime, see [runtime.md](runtime.md)) |
-| `bsxx.cfg` reader rules: names compared exactly (case counts), a key given twice keeps its last value, a section named twice continues the first, lines before the first section are skipped | Read (2023 build, [builds/snskdl-2023.md](builds/snskdl-2023.md#bsxxcfg-and-layout-readers)); the 2016 and 2020 builds use the same `CFG` class, their reader was not compared line by line |
+| `bsxx.cfg` reader rules: names compared exactly (case counts), a key given twice keeps its last value, a section named twice continues the first, lines before the first section are skipped | Read (2023 build, [builds/snskdl-2023.md](builds/snskdl-2023.md)); the 2016 and 2020 builds use the same `CFG` class, their reader was not compared line by line |
 | Layout string escapes (none: the text is kept as written), first of equal keys found | Read (2023 build, same table) |
 
 ### `bsxx.cfg`
@@ -115,7 +120,7 @@ Value forms seen:
 
 - Integers, also as small sums: `182+68*9`, `25*3`, `116+28*0`.
 - Floats with no leading zero: `.125`.
-- Comma lists, items may be sums: `btn_voice, 4, 88, 122, game`; `196, 38, 632, 25*3`.
+- Comma lists, items may be sums: `btn_voice, 4, 88, 122, game`; `196, 38, 632, 25*3`. The lines of `[system button]` are divided at any run of commas, spaces and tabs, so a missing comma does no harm; a line that does not give exactly five items, the last at least four letters long, makes no button (Read).
 - Picture and db names; `printf` patterns (`cg_thumb%d_%d`).
 - Regular expressions, and a pattern with its replacement after a comma: `(bg[0-9]{5})a([a-z]),$1b$2`.
 - Script variable names: `#loveero_meter.delta`, comma lists of them.

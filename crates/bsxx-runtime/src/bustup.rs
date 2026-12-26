@@ -51,6 +51,28 @@ impl Default for Options {
     }
 }
 
+/// `[main window] hair suffix`; none without the key.
+pub fn hair_suffix(cfg: Option<&bsxx_format::cfg::Config>) -> String {
+    cfg.and_then(|c| c.get("main window", "hair suffix"))
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// The eye frames and the dress stages of `[bustup setting]`, where set.
+pub fn cfg_counts(cfg: Option<&bsxx_format::cfg::Config>) -> (Option<u32>, Option<u32>) {
+    let Some(sec) = cfg.and_then(|c| c.section("bustup setting")) else {
+        return (None, None);
+    };
+    // Read: the engine takes the number of eye frames as it is.
+    let eyes = sec.int("eye pattern").filter(|&v| v > 0);
+    // 0 means 6, above 9 is 9.
+    let stages = sec.int("max strip").map(|v| match v {
+        0 => 6,
+        v => v.clamp(1, 9) as u32,
+    });
+    (eyes.map(|v| v.min(u32::MAX as i64) as u32), stages)
+}
+
 /// Whether a name has the shape of a character picture: `bu`, ASCII only,
 /// at least twelve characters.
 pub fn is_bustup_name(name: &str) -> bool {
@@ -216,6 +238,17 @@ impl Bustup {
                 opacity: 255,
             }],
         }
+    }
+}
+
+impl Bustup {
+    /// The picture with eye frame `frame`, tinted (see [`crate::tint`]).
+    pub fn render_tinted(&self, frame: u32, tint: crate::tint::Adjust) -> Picture {
+        let mut p = self.render(frame);
+        for part in &mut p.parts {
+            crate::tint::apply(&mut part.rgba, tint);
+        }
+        p
     }
 }
 

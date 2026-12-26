@@ -25,6 +25,11 @@ fn vs(@builtin(vertex_index) i: u32) -> Out {
 fn fs(in: Out) -> @location(0) vec4<f32> {
     return vec4<f32>(textureSample(tex, samp, in.uv).rgb, 1.0);
 }
+
+@fragment
+fn over(in: Out) -> @location(0) vec4<f32> {
+    return textureSample(tex, samp, in.uv);
+}
 ";
 
 pub struct Gpu {
@@ -33,9 +38,13 @@ pub struct Gpu {
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
     pipeline: wgpu::RenderPipeline,
+    /// The same quad, blended over what is there.
+    blend: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     canvas: Canvas,
+    /// The window-sized picture over the game.
+    over: Option<Canvas>,
     /// The adapter's name, for the start-up note.
     pub adapter: String,
 }
@@ -51,13 +60,14 @@ impl Gpu {
     /// Opens the GPU for `window`. Fails (for the software path) when there
     /// is no adapter or the surface cannot be made.
     pub fn new(window: Arc<Window>, game: (u32, u32)) -> Result<Gpu, String> {
-        let size = window.inner_size();
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        let size = crate::platform::window_size(&window);
+        let instance = wgpu::Instance::default();
         let surface = instance.create_surface(window).map_err(|e| e.to_string())?;
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::LowPower,
             force_fallback_adapter: false,
             compatible_surface: Some(&surface),
+            ..Default::default()
         }))
         .map_err(|e| e.to_string())?;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
@@ -81,8 +91,9 @@ impl Gpu {
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
-            width: size.width.max(1),
-            height: size.height.max(1),
+            color_space: Default::default(),
+            width: size.0.max(1),
+            height: size.1.max(1),
             // FIFO is the v-synced mode every surface has.
             present_mode: wgpu::PresentMode::Fifo,
             desired_maximum_frame_latency: 2,
@@ -122,30 +133,41 @@ impl Gpu {
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: None,
-            bind_group_layouts: &[&layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: None,
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some("vs"),
-                compilation_options: Default::default(),
-                buffers: &[],
+        let make = |entry, target| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: None,
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("vs"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some(entry),
+                    compilation_options: Default::default(),
+                    targets: &[Some(target)],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let pipeline = make("fs", format.into());
+        let blend = make(
+            "over",
+            wgpu::ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
             },
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
-                targets: &[Some(format.into())],
-            }),
-            multiview: None,
-            cache: None,
-        });
+        );
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
@@ -158,17 +180,27 @@ impl Gpu {
             queue,
             config,
             pipeline,
+            blend,
             layout,
             sampler,
             canvas,
+            over: None,
             adapter: adapter.get_info().name,
         })
     }
 
-    /// Uploads the canvas (RGBA, `size`) and presents it scaled into a
-    /// window of `win` pixels. Blocks until the surface can take a frame,
+    /// Uploads the canvas (RGBA, `size`) and presents it scaled into `lb` of
+    /// a window of `win` pixels. `over` is a premultiplied picture of the
+    /// window's size on top, and whether it changed. Blocks until the surface can take a frame,
     /// which is what ties the loop to the display.
-    pub fn draw(&mut self, rgba: &[u8], size: (u32, u32), win: (u32, u32)) {
+    pub fn draw(
+        &mut self,
+        rgba: &[u8],
+        size: (u32, u32),
+        win: (u32, u32),
+        lb: Letterbox,
+        over: Option<(&[u8], bool)>,
+    ) {
         if win.0 == 0 || win.1 == 0 || size.0 == 0 || size.1 == 0 {
             return;
         }
@@ -183,29 +215,32 @@ impl Gpu {
         if self.canvas.size != size {
             self.canvas = Canvas::new(&self.device, &self.layout, &self.sampler, size);
         }
+        // Before the surface is asked: a frame that is dropped below must
+        // not lose the change.
+        match over {
+            Some((px, new)) if px.len() == win.0 as usize * win.1 as usize * 4 => {
+                if new || self.over.as_ref().is_none_or(|o| o.size != win) {
+                    let o = match self.over.take() {
+                        Some(o) if o.size == win => o,
+                        _ => Canvas::new(&self.device, &self.layout, &self.sampler, win),
+                    };
+                    o.upload(&self.queue, px);
+                    self.over = Some(o);
+                }
+            }
+            _ => self.over = None,
+        }
         let frame = match self.surface.get_current_texture() {
-            Ok(f) => f,
-            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+            wgpu::CurrentSurfaceTexture::Success(f)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
+            wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
                 self.surface.configure(&self.device, &self.config);
                 return;
             }
-            // Timeout, out of memory: try again at the next frame.
-            Err(_) => return,
+            // Timeout, hidden window: try again at the next frame.
+            _ => return,
         };
-        self.queue.write_texture(
-            self.canvas.texture.as_image_copy(),
-            rgba,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(size.0 * 4),
-                rows_per_image: Some(size.1),
-            },
-            wgpu::Extent3d {
-                width: size.0,
-                height: size.1,
-                depth_or_array_layers: 1,
-            },
-        );
+        self.canvas.upload(&self.queue, rgba);
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -227,20 +262,44 @@ impl Gpu {
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
-            if let Some((x, y, w, h)) = Letterbox::fit(win, size).viewport(win) {
+            if let Some((x, y, w, h)) = lb.viewport(win) {
                 pass.set_viewport(x, y, w, h, 0.0, 1.0);
                 pass.set_pipeline(&self.pipeline);
                 pass.set_bind_group(0, &self.canvas.bind, &[]);
                 pass.draw(0..3, 0..1);
             }
+            if let Some(o) = &self.over {
+                pass.set_viewport(0.0, 0.0, win.0 as f32, win.1 as f32, 0.0, 1.0);
+                pass.set_pipeline(&self.blend);
+                pass.set_bind_group(0, &o.bind, &[]);
+                pass.draw(0..3, 0..1);
+            }
         }
         self.queue.submit(Some(enc.finish()));
-        frame.present();
+        self.queue.present(frame);
     }
 }
 
 impl Canvas {
+    fn upload(&self, queue: &wgpu::Queue, rgba: &[u8]) {
+        queue.write_texture(
+            self.texture.as_image_copy(),
+            rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(self.size.0 * 4),
+                rows_per_image: Some(self.size.1),
+            },
+            wgpu::Extent3d {
+                width: self.size.0,
+                height: self.size.1,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+
     fn new(
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,

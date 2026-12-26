@@ -288,6 +288,7 @@ impl Host {
             .filter_map(|i| script.message(i).ok())
             .collect();
         let lang = font::probe(messages.iter().map(String::as_str));
+        let hash = script.save_hash();
         let vm = bsxx_vm::Vm::new(script).map_err(|e| e.to_string())?;
         let size = game_size(&files);
 
@@ -353,7 +354,7 @@ impl Host {
                 let original = original_save_dir(&game_path, data_dir.as_deref());
                 prepare_save_dir(d, original.as_deref()).map(|()| d.to_path_buf())
             }
-            None => crate::saves::save_dir(&game_path, data_dir.as_deref()),
+            None => crate::saves::save_dir(&game_path, data_dir.as_deref(), &hash),
         };
         match dir {
             Ok(dir) => {

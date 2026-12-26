@@ -102,6 +102,7 @@ Save files, see [../saves.md](../saves.md):
 | Play-time block: singleton, write, read | 0x45BFE0, 0x45BEB0, 0x45BF40 |
 | VM state: write, read | 0x44BAC0, 0x44BC60 |
 | Object manager: write, read | 0x42C540, 0x42C6D0 |
+| Colour adjustment: `color adjustment` command; manager set enabled, script colour, background colour, get the active one; tint of the character surface; operator dispatch; pixel functions for `*`, `+`, `-`, `/`, `&`, `^` | 0x418030; 0x454BE0, 0x42C3F0, 0x42C480, 0x42C510; 0x4FA740; 0x4935C0; 0x491400, 0x490FD0, 0x4914C0, 0x491540, 0x491740, 0x491870 |
 | Slot viewer (reads the info record) | 0x4E2C10 |
 | `buex_ds%02d.dat` writer | 0x4AEC20 |
 
@@ -266,6 +267,8 @@ How these fit together is in [../sound.md](../sound.md).
 | Reset defaults: text speed `+0x844`, auto speed `+0x848` (0.5, constant at 0x57FB34) | 0x44E2F0 |
 | System settings block of `common.dat` (offsets in the system object: full screen `+0x834`, wipe `+0x83C`, speeds `+0x844`, `+0x848`, window colour `+0x84C`, layer mask `+0x850`, effects `+0x854`, auto mode `+0x858`, cease skip `+0x859`, skip unread `+0x85A`, voice mode `+0x85B`); writer, reader; full screen setter; voice manager writer and reader (per entry key, voice, background voice); common file written by the core release and the slot save | 0x44FBD0, 0x450100; 0x447630; 0x4689D0, 0x468B10; 0x40B270, 0x414740 |
 | Rule picture: file loader keeps the picture's own size; kernels 3 and 4 walk bytes linearly; transition dispatcher | 0x492140, 0x444C40; 0x439FB0, 0x43A000; 0x461530 |
+| Picture classes: draw of plain, parts, cut-in, steam and character layers; load with the extra pictures; script start at load; thumbnail mask | 0x5006B0; 0x500210, 0x5019D0, 0x500280, 0x500DD0; 0x500320; 0x500E10; 0x500910 |
+| CG viewer: background voice volume bar | 0x5031A0 |
 | Picture opacity: blitter reads the byte at `+0x68`; header opacity set; action alpha apply; image object draw and vtable | 0x494330; 0x492640; 0x501620; 0x5006B0, 0x57857C |
 | Voice manager: per-frame ducking (no speaker filter), play (one record per name prefix, message track `+0x18`, loop track `+0x38`, track reused), stop by prefix | 0x466620; 0x467000, 0x469070; 0x467250 |
 | Tall picture shift (bustup vtable 0x57870C slot 0x70; first part height and offset; floor; added to y) | 0x4FA780; 0x429B40 |
@@ -284,9 +287,15 @@ How these fit together is in [../sound.md](../sound.md).
 | Voice manager: per-actor entries from `[config screen]` (`voiceNN` key, `mask`, `voice`, `bgv`, and `voice ex ...`; flag word starts as all ones), entry lookup by the name's two-character key, flag toggle, re-apply, play (entry volume times group volume; started only when entry mask and flag word share a bit and the skip argument is 0) | 0x468C60; 0x468FE0; 0x4685D0; 0x468790; 0x469070 |
 | Voice button handler (needs state 1, skip and auto bits clear, nothing playing; replays every held voice, sets the playing byte +0x735 that a per-frame check clears) | 0x40CD80; 0x467120; 0x40B330 |
 | Game menu button state code (0 normal, 2 on, 3 disabled; the draw base is 0x405190): skip, auto, voice, quick save and hold style, fire, view, disabled in replay | 0x405460, 0x405500, 0x4055A0, 0x405610, 0x405680, 0x405730, 0x4057A0 |
+| `[system button]` line to button (five items, window name of four letters or more); divide a cfg value at commas, spaces and tabs (the same code in `ingk2dl.exe` at the same addresses, and in `kss.exe`) | 0x412260; 0x476A40 |
 | Game menu button factory (id to state class: 0 skip, 1 auto, 2 voice, 3 and 4 quick save and load 0x405680, 5, 6 and 8 save, load and status 0x405610, 7, 9, 11, 13 to 17 plain base, 10 dress by `enable in replay mode` (plain or 0x405610), 12 fire 0x4057A0, 18 to 20 view 0x405730); button name and id table | 0x408280; 0x416BE0 |
 | Open gates of config and similar screens (state 1, 3, 9, 10 with a flag, 7 or 6, state bits 3 to 7 clear, button state below 2) | 0x40D160, 0x40CF90 |
 | Config reset button (control 124, case 0x7C): defaults, BGM controller, voice manager re-apply; no per-actor value is set | 0x4129F0 (calls 0x44E2F0, 0x45ABB0, 0x468790) |
 | Mouse chords: the third `bsxx.ini` byte (+0x76, default 1) gates left-with-right (skip) and left-with-middle (hide) in the left-down case | 0x447860 (case 0x201), reader 0x43C510 |
 | Choice and map phase: skip and auto saved, cleared, restored (`cease skip` drops skip from the saved copy) | 0x412DD0 |
 | BGM selector: map load from `bgmselect db` (list items of two names, key first), play wrapper that maps the name when the option field is nonzero (the 0x2C and load paths call it; title and BGM room do not), replay of the stored BGM after the selector changes (config pick, load, reset 0x7C) | 0x45A710; 0x45AA50; 0x45ABB0 (map singleton 0x45AC20) |
+| Notice windows: load of `[notice]`, add a name (called from the achievement command), show, per-frame step of one and of all, any shown, draw in the presenter | 0x45E0F0; 0x45E3E0 (from 0x401D73); 0x45DD50; 0x45DE20, 0x45E560; 0x45E020; 0x4613F0 |
+| Font maker (size, weight, face, font file), glyph outline at a scale, one-bit text writer and its width | 0x443040; 0x4449E0; 0x499300, 0x499580 |
+| Command handlers: `sync`; `pan`; `pcall`; `pts`; `set levelmeter`; `get object count`; `clear object`; pan of a voice prefix in the voice manager | 0x4177E0; 0x417DD0; 0x4183F0; 0x418750; 0x418A50; 0x418B10; 0x418C10; 0x4679C0 |
+| Layer list: take a node from the pool, put a node before the end mark, move to the tail, delete (unlinks the node and its children), look up by number | 0x497B90, 0x497D80, 0x498040, 0x497800, 0x4980B0 |
+| Automatic hiding of a window; message window: draw of the pictures and of the text, set a message of a group | 0x41A7D0; 0x505AC0, 0x506020, 0x5066D0 |

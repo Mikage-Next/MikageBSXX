@@ -6,7 +6,7 @@ How sure:
 
 - **Read**: read from the engine program.
 - **Scripts**: from how the scripts use it.
-- **Run**: our VM runs the scripts this way without errors (headless, no comparison with the original yet).
+- **Run**: our VM runs the scripts this way without errors. The runs compared with the original call by call are in [trace.md](trace.md#checks-so-far).
 
 ## Two halves
 
@@ -14,7 +14,7 @@ The engine splits the opcodes in two. The VM half (arithmetic, moves, jumps, cal
 
 There is no table of engine functions called by number: the engine opcodes are fixed, 0x1D to 0x41, and are the same set in every game read so far. Menus and other screens are not built in script; the script calls them by name through opcode 0x37 (`system`), for example `title` or `staffroll`. (Read, Scripts)
 
-The engine of 2022 and later builds also runs Lua 5.2: `boot.lua` from `embed.bsa` at start-up, Lua screens through the `state` command, and opcode 0x41. See [engine.md](engine.md). (Read)
+The engine of 2012 and of 2022 and later builds also runs Lua 5.2: `boot.lua` from `embed.bsa` at start-up, Lua screens through the `state` command, and opcode 0x41. See [engine.md](engine.md). (Read)
 
 ## State
 
@@ -54,7 +54,7 @@ Layout of the 18-byte instructions: opcode, a zero byte, u32 result register, op
 
 | Opcode | Length | What it does |
 | --- | --- | --- |
-| 0x00 | 1 | Reset: clear stack, `#` variables, choices and the message ring; go to label `boot`. Then the engine resets and the script goes on at the label `title` with a transition (see [runtime.md](runtime.md#commands-of-the-2014-to-2020-builds)). |
+| 0x00 | 1 | Reset: clear stack, `#` variables, choices and the message ring; go to label `boot`. Then the engine resets and the script goes on at the label `title` with a transition (see [runtime.md](runtime.md#named-commands)). |
 | 0x01 | 1 | Quit. |
 | 0x02 | 1 | Close (another way; not read yet). The pc stays put. |
 | 0x03 | 5 | Go to label n. |
@@ -88,7 +88,7 @@ Arguments are stack slots in order: `i` integer, `s` string. (Read; counts and a
 | 0x22 | layer_show | i layer, i mode | -1 deletes the layer; 0 and 1 set a state byte. |
 | 0x23 | layer_action | i layer, i mode, ... | Mode 6: run a named action (`name,number`); mode 7: set a frame; others: a timed action. |
 | 0x24 | screen_effect | i kind, i, i | 0 reverse, 1 greyscale, 2 blur, 3 blackout, 4 afterimage. |
-| 0x25 | cg_seen | s | Marks a picture as seen in `cg.dat`. |
+| 0x25 | cg_seen | s | Marks a picture as seen in `cg.dat`. Loading a picture into a layer marks it too (see [runtime.md](runtime.md#museum)). |
 | 0x26 | window_show | i window, i on | Windows 0 to 3 are `mesg`, `game`, `info`, `extr`. The windows `[follow window view]` lists for the one named are set too. |
 | 0x27 | commit | i transition, i time | Shows what the layer opcodes set up, with a transition over time × 100 ms. |
 | 0x28 | commit_rule | i, i, s rule | As 0x27 with a rule picture. |
@@ -104,7 +104,7 @@ Arguments are stack slots in order: `i` integer, `s` string. (Read; counts and a
 | 0x32 | sound_play | s, i repeat | The one-shot sound effect. Repeat 0 plays once, n plays n more times, negative loops. Skipped while skipping. |
 | 0x34 | select | inline u32 | Shows the registered choices and waits. |
 | 0x35 | wait | i mode, i time | Mode 0 and 1: time × 100 ms; 2: until effects end; 3 and up: until something else ends it. |
-| 0x36 | scene_mark | inline label | Marks a scene as seen in `scene.dat`; a negative operand ends a scene replay (see [runtime.md](runtime.md)). |
+| 0x36 | scene_mark | inline label | Marks a scene as seen in `scene.dat`; the operand is an index into the label table; a negative operand ends a scene replay (see [runtime.md](runtime.md)). |
 | 0x37 | system | s command | Runs a named engine command: `title`, `staffroll`, `custom map`, `auto save` and others, some with arguments in the text. |
 | 0x38 | label | inline label | The code reached a label. |
 | 0x39 | image_change | i layer, s file, i kind, i, i | General layer setup (侵蝕 and later). |
@@ -121,5 +121,5 @@ Message voices start from the message opcode (0x1D), not from a sound opcode. No
 
 ## Not known yet
 
-- What a few `system` commands do (`sync`, `color adjustment`, the scene table); see [engine.md](engine.md) for the list.
+- What the scene table does.
 - Float variables and how they turn into integers.
