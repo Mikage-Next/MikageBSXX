@@ -581,7 +581,8 @@ impl ClassicConfig {
         match (self.mode, id, btn) {
             (Mode::Main, ID_RESET, _) => {
                 button::play(ctx, SysSound::Done);
-                reset_options_for(ctx.options, self.cfg.as_ref(), true);
+                let version = ctx.vm.script().version;
+                reset_options_for(ctx.options, self.cfg.as_ref(), Some(version));
                 if let Some(s) = ctx.sound.as_mut() {
                     push_volumes(ctx.options, s);
                 }

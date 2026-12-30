@@ -629,7 +629,8 @@ impl Session {
             // The classic config screen is the one with a base picture.
             let classic = c
                 .section("config screen")
-                .is_some_and(|s| s.get("config base").is_some());
+                .is_some_and(|s| s.get("config base").is_some())
+                .then(|| s.vm.script().version);
             s.options.effects = crate::screens::config::default_effects(Some(c), classic);
         }
         for n in notes {

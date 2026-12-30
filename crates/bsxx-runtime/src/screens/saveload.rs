@@ -581,7 +581,7 @@ pub fn open_with(kind: SaveLoadKind, ctx: &mut ScreenCtx, save_disabled: bool) -
         look,
         dir: ctx.options.save_dir.clone(),
         hash: ctx.vm.script().save_hash(),
-        info_len: crate::saves::generation_of(ctx.vm.script()).info_len(),
+        info_len: crate::saves::generation_of(ctx.vm.script().version, false).info_len(),
         snapshot: None,
         thumb_from: None,
         save_disabled,

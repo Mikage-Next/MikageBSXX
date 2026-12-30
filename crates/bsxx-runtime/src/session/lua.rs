@@ -9,6 +9,8 @@ use crate::lua::{LuaCtx, LuaHost, LuaRequest};
 #[derive(Default)]
 pub(super) struct LuaSide {
     pub(super) host: Option<LuaHost>,
+    /// The game embeds a `boot` script.
+    boot: bool,
     pub(super) windows: InfoWindows,
     /// The pointer as the last input gave it, -1 when unknown.
     pub(super) pointer: Option<(i32, i32)>,
@@ -23,7 +25,8 @@ impl Session {
     /// Makes the Lua state when the game embeds a `boot` script, runs it and
     /// loads the custom info windows.
     pub(super) fn start_lua(&mut self) {
-        if self.assets.embed("boot").is_none() {
+        self.lua.boot = self.assets.embed("boot").is_some();
+        if !self.lua.boot {
             return;
         }
         let mut host = match LuaHost::new((self.config.width, self.config.height)) {
@@ -38,6 +41,11 @@ impl Session {
         self.with_lua(|h, c| h.load(c, "boot"));
         let windows = self.with_lua(InfoWindows::load);
         self.lua.windows = windows.unwrap_or_default();
+    }
+
+    /// Whether the game embeds a `boot` script, so its engine has Lua.
+    pub(crate) fn lua_boot(&self) -> bool {
+        self.lua.boot
     }
 
     /// Runs `f` with the Lua state; `None` when the game has none.

@@ -151,14 +151,13 @@ fn a_game_without_the_gauge_keys_ignores_desire() {
 #[test]
 fn gauge_rows_go_through_a_2014_slot() {
     use bsxx_format::save::{SaveGeneration, SlotSave};
-    let mut s = start(&script(true, &["a", "b"]));
+    let mut a = script(true, &["a", "b"]);
+    a.minor = Some(1);
+    let mut s = start(&a);
     assert_eq!(s.run_until_blocked(10_000).unwrap(), Stop::Message);
-    // a slot of the 2014 kind in memory, as a loaded file would leave
-    let mut base = s.save_slot();
-    base.generation = SaveGeneration::G2014;
-    base.lua = None;
-    base.vm.label = None;
-    s.load_slot(&base).unwrap();
+    assert_eq!(s.save_slot().generation, SaveGeneration::G2014);
+    // the extra window is the fourth one of the common file
+    assert_eq!(s.save_common().window_flags, [1; 4]);
     s.set_gauge_row_values(&[(-1, 5), (20, 30)]);
     let bytes = s.save_slot().write();
     let layout = s.slot_layout_for(&bytes).unwrap();
