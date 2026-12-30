@@ -36,6 +36,6 @@ The engine of 2012 and the newer one run Lua 5.2. At start-up it runs `boot.lua`
 ## What this means for the port
 
 - One shared engine, no per-game modules unless a later title proves otherwise.
-- No look at the program: the differences between generations follow from the script's version, the keys `bsxx.cfg` has and the layout of a save file. A command no build has is reported, never passed over.
+- No look at the program: the differences between generations follow from the script's version, the keys `bsxx.cfg` has and whether the game ships a Lua `boot` script. A command no build has is reported, never passed over.
 - No game constants in code: screen positions, names and variables come from `bsxx.cfg` and the layout files.
 - A Lua 5.2 interpreter, started when the game ships a `boot` script in its `embed` archive (see [runtime.md](runtime.md#lua)).

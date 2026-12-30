@@ -73,6 +73,7 @@ cargo run --release -p bsxx-tool -- check <游戏目录或镜像>
 - [引擎与游戏](docs/engine.md)、[运行时](docs/runtime.md)、[脚本虚拟机](docs/vm.md)、[声音](docs/sound.md)
 - [文件格式](docs/formats.md)、[存档](docs/saves.md)
 - [Trace 比对](docs/trace.md)、[尚未确认的推测](docs/guesses.md)
+- [架构决策记录](docs/adr/README.md)
 - 引擎版本：[2012](docs/builds/engine-2012.md)、[2014 至 2020](docs/builds/engine-2014-20.md)、[2022 至 2025](docs/builds/engine-2022-25.md)、[侵蝕的地址表](docs/builds/snskdl-2023.md)
 
 ## 结构
