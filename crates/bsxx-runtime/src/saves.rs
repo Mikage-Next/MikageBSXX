@@ -109,12 +109,38 @@ pub(crate) struct SaveRest {
     lua: [Option<LuaText>; 2],
 }
 
-/// The save layout the runtime writes for a script without a file to go by.
-pub(crate) fn generation_of(script: &bsxx_format::script::Script) -> SaveGeneration {
-    match script.version.0 {
-        2 => SaveGeneration::G2012,
-        _ => SaveGeneration::G2022,
+/// The liquid level of the 2014 to 2016 builds, and the `hell` mode of the
+/// later ones.
+const LIQUID_MAX: u32 = 0x7FFF_FFFF;
+
+/// The save layout of a game. Read and checked on files: a program accepts
+/// one script version only, and 3.0 to 3.2 have neither the label field nor
+/// Lua. Version 3.3 was used with and without Lua; the builds that have it
+/// come with a `boot` script (`lua_boot`), which they run at the start.
+pub(crate) fn generation_of(version: (u8, u8), lua_boot: bool) -> SaveGeneration {
+    match version {
+        (0..=2, _) => SaveGeneration::G2012,
+        (3, 0..=2) => SaveGeneration::G2014,
+        _ if lua_boot => SaveGeneration::G2022,
+        _ => SaveGeneration::G2020,
     }
+}
+
+/// Puts a slot into the layout of `g`. Older versions of this player
+/// wrote every new slot in the 2022 layout, which the older programs cannot
+/// load. 2012 is left alone: its files were always written as such.
+fn adopt_slot(s: &mut SlotSave, g: SaveGeneration) {
+    if s.generation == g || SaveGeneration::G2012 == g || s.generation == SaveGeneration::G2012 {
+        return;
+    }
+    s.generation = g;
+    s.vm.label = g.has_label().then_some(s.vm.label.unwrap_or(-1));
+    s.lua = g.has_lua().then(|| s.lua.take().unwrap_or_else(empty_lua));
+}
+
+/// The Lua text of a game whose scripts stored nothing.
+fn empty_lua() -> LuaText {
+    LuaText::from_text("{}")
 }
 
 impl SaveRest {
@@ -184,6 +210,74 @@ fn ring_from_save(vm: &VmState) -> Vec<usize> {
 }
 
 impl Session {
+    /// The save layout of the running game.
+    pub(crate) fn save_generation(&self) -> SaveGeneration {
+        generation_of(self.vm.script().version, self.lua_boot())
+    }
+
+    /// Whether the game runs on the first 2014 build (黒の教室), which keeps
+    /// its settings as single bytes (see `is_switch_tail`). Read: it is the
+    /// one build without the BGM selector, so its cfg has no `bgmselect db`;
+    /// the later games with this script version all have the key.
+    fn has_switch_tail(&self) -> bool {
+        self.save_generation() == SaveGeneration::G2014
+            && self.vm.script().version.1 <= 1
+            && self
+                .game_cfg()
+                .and_then(|c| c.section("main window"))
+                .is_some_and(|s| s.get("bgmselect db").is_none())
+    }
+
+    /// The liquid level a new `common.dat` starts with (Read).
+    fn default_liquid(&self) -> u32 {
+        let g = self.save_generation();
+        if g == SaveGeneration::G2012 {
+            return 0;
+        }
+        if g == SaveGeneration::G2014 && self.vm.script().version.1 <= 1 {
+            return LIQUID_MAX;
+        }
+        let mode = self
+            .game_cfg()
+            .and_then(|c| c.section("main window"))
+            .and_then(|s| s.get("liquid mode"));
+        match mode.map(str::trim) {
+            Some("hell") => LIQUID_MAX,
+            Some("zetsurin") => 2,
+            Some("normal") => 1,
+            _ => 0,
+        }
+    }
+
+    /// Windows of the engine in the save files: the extra window is one of
+    /// them when it has gauge rows.
+    fn own_windows(&self, g: SaveGeneration) -> usize {
+        OWN_WINDOWS + usize::from(self.gauge_for_slot(g).is_some())
+    }
+
+    /// `adopt_slot` for a common file. One with Lua text in a game without
+    /// Lua was written by an older version of this player, so the parts it
+    /// got wrong start from their defaults.
+    fn adopt_common(&self, c: &mut CommonSave) {
+        let g = self.save_generation();
+        if c.generation == g || g == SaveGeneration::G2012 || c.generation == SaveGeneration::G2012
+        {
+            return;
+        }
+        c.generation = g;
+        if g.has_lua() {
+            c.lua.get_or_insert_with(empty_lua);
+        } else if c.lua.take().is_some() {
+            c.liquid = self.default_liquid();
+            let windows = self.own_windows(g).max(c.window_flags.len());
+            c.window_flags.resize(windows, 1);
+            if self.has_switch_tail() {
+                // `store_settings` fills the bytes in.
+                set_switch_tail(c, [0; 12]);
+            }
+        }
+    }
+
     fn constant_index(&self, name: &str) -> Option<u32> {
         let sc = self.vm.script();
         (0..sc.string_count(CONSTANT_TABLE))
@@ -307,7 +401,9 @@ impl Session {
         }
         // Show the rebuilt layers at once, as a commit with id 0 does.
         self.commit(0, 0, None);
-        self.saves.slot = Some(save.clone());
+        let mut kept = save.clone();
+        adopt_slot(&mut kept, self.save_generation());
+        self.saves.slot = Some(kept);
         // Windows come back in their saved states, then the last message.
         let mut states: Vec<u32> = save
             .layers
@@ -536,7 +632,7 @@ impl Session {
     }
 
     fn blank_slot(&self) -> SlotSave {
-        let g = generation_of(self.vm.script());
+        let g = self.save_generation();
         let old = g == SaveGeneration::G2012;
         let mut raw = vec![0u8; g.info_len()];
         if !old {
@@ -570,7 +666,7 @@ impl Session {
                 label: g.has_label().then_some(-1),
                 pending: (0, 0),
             },
-            lua: Some(LuaText::from_text("{}")),
+            lua: g.has_lua().then(empty_lua),
             sync_messages: 0,
             bgm_index: -1,
             looping_se: Vec::new(),
@@ -595,7 +691,7 @@ impl Session {
 
     /// The session as a slot file. Fields the runtime has no state for come
     /// from the slot loaded before, else from plain defaults (no thumbnail,
-    /// empty date, 2022 engine layout).
+    /// empty date, the layout of the game's engine).
     pub fn save_slot(&self) -> SlotSave {
         let mut s = match &self.saves.slot {
             Some(t) => t.clone(),
@@ -849,7 +945,9 @@ impl Session {
                     .collect(),
             );
         }
-        self.saves.common = Some(common.clone());
+        let mut kept = common.clone();
+        self.adopt_common(&mut kept);
+        self.saves.common = Some(kept);
         Ok(())
     }
 
@@ -882,8 +980,8 @@ impl Session {
     /// The player settings stored in the common file go into the options.
     /// The per-character voice volumes and the settings block of items 4 to
     /// 14 are applied in every layout (the block has the same fields in the
-    /// same order in the 2014 to 2023 builds; see `is_switch_tail` for the
-    /// one build whose tail differs).
+    /// same order in the 2014 to 2023 builds; see `switches` for the one
+    /// build whose tail differs).
     fn apply_settings(&mut self, c: &CommonSave) {
         for &(key, voice, bgv) in &c.voice_map {
             if let Some(i) = self.voice_slot(key) {
@@ -916,7 +1014,8 @@ impl Session {
                 *hold = f != 0;
             }
         }
-        if let Some((b, at)) = switches(c) {
+        if let Some((b, at)) = switches(c, self.has_switch_tail()) {
+            let o = &mut self.options;
             let on = |i: usize| b[i] != 0;
             for &(i, bit) in at.fx {
                 o.effects = o.effects & !bit | if on(i) { bit } else { 0 };
@@ -927,6 +1026,7 @@ impl Session {
             o.voice_mode = b[at.cease + 2].min(3);
             return;
         }
+        let o = &mut self.options;
         o.effects = c.option_flags;
         let [auto, cease, unread, voice] = c.mode_bytes;
         self.auto = auto != 0;
@@ -960,7 +1060,7 @@ impl Session {
         for (f, &hold) in c.window_flags.iter_mut().take(OWN_WINDOWS).zip(&o.hold) {
             *f = u8::from(hold);
         }
-        if let Some((mut b, at)) = switches(c) {
+        if let Some((mut b, at)) = switches(c, self.has_switch_tail()) {
             let keep = |old: u8, on: bool| if (old != 0) == on { old } else { u8::from(on) };
             for &(i, bit) in at.fx {
                 b[i] = keep(b[i], o.effects & bit != 0);
@@ -1025,10 +1125,10 @@ impl Session {
 
     fn blank_common(&self) -> CommonSave {
         let sc = self.vm.script();
-        let generation = generation_of(sc);
+        let generation = self.save_generation();
         let old = generation == SaveGeneration::G2012;
         // Read: every window keeps its hold switch, which starts on.
-        let mut window_flags = vec![1; OWN_WINDOWS];
+        let mut window_flags = vec![1; self.own_windows(generation)];
         window_flags.extend(self.info_windows().shown().filter(|_| old).map(|_| 1));
         CommonSave {
             generation,
@@ -1038,7 +1138,7 @@ impl Session {
             full_screen: 0,
             unknown_838: 0,
             wipe: 0,
-            liquid: 0,
+            liquid: self.default_liquid(),
             text_speed: 0.5,
             auto_speed: 0.5,
             message_bg_color: 0xFF00_0000,
@@ -1056,7 +1156,7 @@ impl Session {
             globals: Vec::new(),
             cg_seen: Vec::new(),
             scene_seen: Vec::new(),
-            lua: Some(LuaText::from_text("{}")),
+            lua: generation.has_lua().then(empty_lua),
             master_volume: 1.0,
             bgm_volume: 1.0,
             bgm_attenuated_volume: 1.0,
@@ -1178,7 +1278,9 @@ impl Session {
             let data = std::fs::read(d.join("common.dat")).ok()?;
             let layout = self.common_layout_for(&data).ok()?;
             let c = CommonSave::read(&data, &layout).ok()?;
-            (c.hash == self.vm.script().save_hash()).then_some(c)
+            let mut c = (c.hash == self.vm.script().save_hash()).then_some(c)?;
+            self.adopt_common(&mut c);
+            Some(c)
         });
         if let Some(c) = &from_disk {
             self.options.dress.apply_seen(&c.costume_seen, true);
@@ -1293,20 +1395,26 @@ impl Session {
             .is_some_and(|d| d.join(QUICK_FILE).is_file())
     }
 
-    /// Loads a slot file; closes every screen on success.
-    /// The layout of a slot file. With the gauge on, the 2014 layout with
-    /// the extra window as window 3 and one pair of words per row is tried
-    /// first (the file does not say how many rows there are).
+    /// The layout of a slot file. The one of the game's engine is tried
+    /// first, with the extra window as window 3 when it has gauge rows (the
+    /// file does not say how many there are). Slots of older versions of
+    /// this player are in the 2022 layout whatever the game.
     pub fn slot_layout_for(&self, data: &[u8]) -> Result<bsxx_format::save::SlotLayout> {
         use bsxx_format::save::{ExtraWindowKind, SlotLayout};
-        let rows = self.gauge_row_count();
-        if rows > 0 {
-            let mut l = SlotLayout::new(SaveGeneration::G2014);
-            l.windows = 4;
-            l.extra_window = Some(3);
-            l.extra_kind = ExtraWindowKind::Gauge { rows };
-            if SlotSave::read(data, &l).is_ok_and(|s| s.layers.is_some()) {
-                return Ok(l);
+        let g = self.save_generation();
+        if g != SaveGeneration::G2012 {
+            let plain = SlotLayout::new(g);
+            let rows = self.gauge_for_slot(g).map(|r| r.len());
+            let gauge = rows.map(|rows| SlotLayout {
+                windows: OWN_WINDOWS + 1,
+                extra_window: Some(OWN_WINDOWS),
+                extra_kind: ExtraWindowKind::Gauge { rows },
+                ..plain
+            });
+            for l in gauge.into_iter().chain([plain]) {
+                if SlotSave::read(data, &l).is_ok_and(|s| s.layers.is_some()) {
+                    return Ok(l);
+                }
             }
         }
         SlotLayout::guess(data).map_err(|e| err(e.to_string()))
@@ -1366,10 +1474,8 @@ const QUICK_FILE: &str = "no-01";
 /// layer mask where the later builds have the effect word, the four mode
 /// bytes and a word. In order: blink, parts animation, cut-in animation,
 /// cut-in, auto mode, x countdown, hair, steam, the master switch of the
-/// effects, cease skip, skip unread and the voice mode. A file is taken for
-/// that layout when all 12 bytes are 0 or 1 (the last one 0 to 3). A word of
-/// the later builds has its master bit (0x80 in the top byte) set unless
-/// the player turned the effects off.
+/// effects, cease skip, skip unread and the voice mode. A 2014 file of that game
+/// has them when all 12 bytes are 0 or 1 (the last one 0 to 3).
 fn is_switch_tail(c: &CommonSave) -> bool {
     let b = switch_tail(c);
     c.generation == SaveGeneration::G2014 && b[..11].iter().all(|&v| v <= 1) && b[11] <= 3
@@ -1398,15 +1504,16 @@ struct SwitchPlaces {
     cease: usize,
 }
 
-/// The switch bytes of a file that has them, and their places.
-fn switches(c: &CommonSave) -> Option<(Vec<u8>, SwitchPlaces)> {
+/// The switch bytes of a file that has them, and their places. `tail`:
+/// the game is the one with the 12 bytes (`Session::has_switch_tail`).
+fn switches(c: &CommonSave, tail: bool) -> Option<(Vec<u8>, SwitchPlaces)> {
     if c.generation == SaveGeneration::G2012 {
         let mut b = c.switches.clone();
         b.resize(10, 0);
         let (fx, auto, cease) = (&SWITCH_FX_2012[..], 4, 7);
         return Some((b, SwitchPlaces { fx, auto, cease }));
     }
-    is_switch_tail(c).then(|| {
+    (tail && is_switch_tail(c)).then(|| {
         let (fx, auto, cease) = (&SWITCH_FX[..], 4, 9);
         (switch_tail(c).to_vec(), SwitchPlaces { fx, auto, cease })
     })

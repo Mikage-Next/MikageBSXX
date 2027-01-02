@@ -4,7 +4,7 @@ The original engine keeps its saves in a folder per game: one `common.dat` for t
 
 How each statement was checked: **Read** means read from the program's code, **Files** means checked on real save files. Where neither is marked, it is a plain description. Addresses for the 侵蝕 build are in [builds/snskdl-2023.md](builds/snskdl-2023.md).
 
-Real files seen: `common.dat` from 侵蝕 and キョウセイ支配 (2022 engine) and from 放課後3 (2016 engine), and four slot files from 侵蝕 (a manual slot 1, 2 and 3 and a quick save, all 2022 engine). The slot parts below are marked **Files** where those four showed them, **Read** otherwise.
+Real files seen: `common.dat` from 侵蝕 and キョウセイ支配 (2022 engine) and slot files from 侵蝕 (manual slots and a quick save); and a `common.dat` with a slot from each of 黒の教室 (2014), 恥辱の制服 (2015), 放課後3 (2016), 支配の教壇 (2018) and 支配の教壇II (2020), written by the original programs under Wine. The slot parts below are marked **Files** where the 侵蝕 slots showed them, **Read** otherwise; the older slots were checked as a whole (see [Generations](#generations)).
 
 ## Where saves live
 
@@ -142,11 +142,11 @@ The classic config screen's sliders set items 8 and 9 as `1 - slider` (`hkg3.exe
 | 10 | +0xD12 | Skip unread (otherwise skip passes read lines only) | 0 | item 13 byte 2 |
 | 11 | +0xD13 | Voice mode 0 to 3 (compared with 1, 2 and 3) | 0 | item 13 byte 3 |
 
-The classic config screen's control ids are 6 (cut-in), 7 (cut-in animation), 8 (parts animation), 9 (blink), 10 (x countdown), 12 (hair), 13 (steam) and one for the master switch; ids 1 to 5 toggle the layer mask bits and 0 the wipe. Id 11 switches a byte outside the block (+0x700) that is not saved; it is probably the ahe switch (see [open guesses](guesses.md)). Jerk has no switch in this build. The runtime reads the 12 bytes into the same fields as the later layout (`Options::effects` bits, `auto`, `cease_skip`, `skip_unread`, `voice_mode`), keeps the bits that have no byte, and writes them back byte for byte unless a setting changed. A file is read as this layout when generation 2014 and all 12 bytes are 0 or 1 (the last 0 to 3); a later build's effect word has 0x80 in its top byte unless the effects are off. No `common.dat` of `kk.exe` was seen; the 12 bytes were decoded from the program, so the file layout is not checked against a real file.
+The classic config screen's control ids are 6 (cut-in), 7 (cut-in animation), 8 (parts animation), 9 (blink), 10 (x countdown), 12 (hair), 13 (steam) and one for the master switch; ids 1 to 5 toggle the layer mask bits and 0 the wipe. Id 11 switches a byte outside the block (+0x700) that is not saved; it is probably the ahe switch (see [open guesses](guesses.md)). Jerk has no switch in this build. The runtime reads the 12 bytes into the same fields as the later layout (`Options::effects` bits, `auto`, `cease_skip`, `skip_unread`, `voice_mode`), keeps the bits that have no byte, and writes them back byte for byte unless a setting changed. The runtime knows this build by its config: script 3.1 and no `bgmselect db` in `[main window]`, a key every other 3.1 game on hand has. The bytes themselves cannot tell, because a later build with the effects switched off has a small effect word too. Files: a new `common.dat` of `kk.exe` has 1 1 1 1 0 1 0 1 1 0 0 0, the defaults of the table.
 
 Not in `common.dat` (nothing was found in the writer): the per character voice on/off switches (the voice manager starts with all switches on), the square mode, auto select and mouse or wheel options. The mouse chord and wheel bytes come from `bsxx.ini`, which the engine only reads. The original writes `common.dat` when the engine ends and whenever a slot is saved, not when a setting is changed; `Session::write_common` does the first and the slot save the second, and `bsxx-player` calls it when its window closes.
 
-Item 15 and 31 and 33 have game-data lengths (the number of `type%d pos0` keys in the select window config, the `ch%d default volume` keys, the registered windows). `CommonLayout::guess` tries 0 to 16, 0 to 32 and 0 to 8, with the two optional blocks off, a zero flag table and printable ASCII voice keys, and takes the one layout that ends exactly at the end of the file. It finds `2, 5, 3` for the three files. If several layouts fit, it takes the one with the fewest windows when that is unique, otherwise it fails.
+Item 15 and 31 and 33 have game-data lengths (the number of `type%d pos0` keys in the select window config, the `ch%d default volume` keys, the registered windows: three, and the extra window as a fourth in a 3.1 game whose `[extra window]` has a `base` picture and `desire` rows, as in 恥辱の制服). The runtime takes the lengths from the game's config first and falls back on `CommonLayout::guess`, which tries 0 to 16, 0 to 32 and 0 to 8, with the two optional blocks off, a zero flag table and printable ASCII voice keys, and takes the one layout that ends exactly at the end of the file. It finds `2, 5, 3` for the three files. If several layouts fit, it takes the one with the fewest windows when that is unique, otherwise it fails.
 
 Sizes of the real files: 40001 (侵蝕), 40465 (キョウセイ支配), 35749 (放課後3). Values seen: 36301, 36707 and 32212 read flags; 3004, 3036 and 3090 CG flags; 215, 188 and 119 scene flags.
 
@@ -292,10 +292,33 @@ The costume tables of common item 17 and slot item 5 are the dress state of [run
 
 | | 2012 | 2014-18 | 2020 | 2022+ |
 | --- | --- | --- | --- | --- |
-| Seen | 特別授業3SLG (program only, no file) | 放課後3 | 支配の教壇II (program only, no file) | 侵蝕, キョウセイ支配 |
+| Seen | 特別授業3SLG (program only, no file) | 黒の教室, 恥辱の制服, 放課後3, 支配の教壇 | 支配の教壇II | 侵蝕, キョウセイ支配 |
+| Script version | 2.x | 3.0 to 3.2 | 3.3 | 3.3 |
+| `boot` script in `embed.bsa` | yes | no | no | yes |
 | Lua blocks (common 25, slot item 5.8) | yes | no | no | yes |
 | Play-time block in slots | 6 u32 | 9 u32 | 9 u32 | 9 u32 |
 | Label in the VM state | no | no | yes | yes |
+
+### How the layout is chosen
+
+The files do not name their generation, and the script version alone does not decide it: 3.3 is used by the engine of 2020 and by the ones from 2022 on. The runtime takes 2.x as 2012 and 3.0 to 3.2 as 2014-18; for 3.3 it looks for the Lua `boot` script in the game's `embed` archive, which only the engines with Lua have. With it the layout is 2022+, without it 2020. New files are written in that layout, and a file on disk is read in it first; `SlotLayout::guess` and `CommonLayout::guess` are the fallback.
+
+Versions of the player up to 0.2.0 wrote every new file of a 3.x game in the 2022 layout, which the engines of 2014 to 2020 do not load. When such a file is loaded, the runtime takes over its contents, and the next save writes it in the game's own layout.
+
+Defaults that differ in a new `common.dat`:
+
+| | Default |
+| --- | --- |
+| Effect word | 3.1: 0x80000097; 3.2: 0x80000E97; 3.3: 0x80001D97; plus 8 with `detailed effect setting` |
+| Liquid level | 3.1: 0x7FFFFFFF; later from `liquid mode` in `[main window]`: `hell` 0x7FFFFFFF, `zetsurin` 2, `normal` 1, otherwise 0 |
+
+Checked under Wine with `kk.exe`, `cs.exe`, `hkg3.exe`, `snk.exe` and `snk2.exe`:
+
+- The originals' files decode to the last byte in the layouts of the table.
+- Except for `cs.exe`, a new `common.dat` of the runtime has the same decoded contents as the original's at the same message.
+- New slots of the runtime load in all five originals, on plain scenes and, where tried, with character pictures (`kk.exe`, `cs.exe`, `snk.exe`), on the map (`hkg3.exe`, `snk2.exe`) and with the gauges of the extra window (`cs.exe`).
+
+The preview text of a `kk.exe` slot differs: the original stores the raw `【\B】` with no line break, the runtime the hero's name and a line break. The original loads both.
 
 ### 2012
 
@@ -308,14 +331,15 @@ Where the files of `tjslg.exe` differ (Read; no original file has been seen):
 
 New files of such a game are written in this layout.
 
-The play-time block (from 2014) and the label field (from 2020) of the 2014 to 2020 builds are Read (2014-20 programs) from the save writers of the old programs; no 2014 to 2020 slot file has been seen. See [builds/engine-2014-20.md](builds/engine-2014-20.md).
+The play-time block (from 2014) and the label field (from 2020) of the 2014 to 2020 builds were read from the save writers of the old programs, and the slot files agree. (Read, Files) See [builds/engine-2014-20.md](builds/engine-2014-20.md).
 
-`common.dat` has no Lua and no label field, so the layout detection cannot tell 2014-18 from 2020 and reports the older name. In the older engines the two optional table blocks are guarded by flags in the system object; they are off in the files. (Files for 放課後3; Read for the 2014 to 2020 programs.) The window, object and museum internals of the older builds were not compared with the 2022 build.
+`common.dat` has no Lua and no label field, so the layout detection cannot tell 2014-18 from 2020 and reports the older name. In the older engines the two optional table blocks are guarded by flags in the system object; they are off in the files. (Read, Files) The window, object and museum internals of the older builds were not compared with the 2022 build.
 
 ## Not known
 
 - The meaning of most scalar fields in `common.dat` (items 4 to 6, 8, 9, 11, 13, 14, 30, 32, the second float of the voice map).
 - The lists other than the playlists (no sample file has an item), the optional unlock block.
+- The slot data of an extra window in a game of script 3.2 or later: the programs have a form with a state word and a level, but no game on hand has the `base` key that turns it on, so the runtime does not write it.
 - The thumbnail pixel order, the play-time counters, the two unknown object fields (+0x94, +0x98), the meaning of the first word of a choice record, the on-disk form of a button object node (kind 0xA0; the runtime writes it like the other picture nodes) and the slot 0 the game writes on entering the map (no real file exists; the runtime's is made as a normal slot with UI mode 9), the window state values (all 0 in the files) and a non-empty slot flag table.
 - What the Lua code stores in its tables; it lives in the game's embedded archive and was not read.
 

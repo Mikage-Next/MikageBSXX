@@ -43,6 +43,8 @@ pub(crate) struct Asm {
     labels: Vec<(String, u32)>,
     /// Header entries: register id, variable kind, index.
     entries: Vec<(u16, u16, u32)>,
+    /// Minor script version, 3 when not set.
+    pub(crate) minor: Option<u8>,
 }
 
 fn op(kind: u16, value: i32) -> Vec<u8> {
@@ -164,6 +166,9 @@ impl Asm {
     pub(crate) fn build(&self) -> Script {
         let mut out = vec![0u8; 0xA8];
         out[..16].copy_from_slice(b"BSXScript 3.3\0\0\0");
+        if let Some(minor) = self.minor {
+            out[12] = b'0' + minor;
+        }
         let set = |out: &mut Vec<u8>, at: usize, v: usize| {
             out[at..at + 4].copy_from_slice(&(v as u32).to_le_bytes())
         };
@@ -2790,7 +2795,7 @@ mod saves {
         s.vm.registers[2] = -5;
         let save = s.save_slot();
         let bytes = save.write();
-        let back = SlotSave::read(&bytes, &SlotLayout::new(SaveGeneration::G2022)).unwrap();
+        let back = SlotSave::read(&bytes, &SlotLayout::new(save.generation)).unwrap();
         assert_eq!(back.write(), bytes);
         assert_eq!(back.vm, save.vm);
 
@@ -2894,7 +2899,7 @@ mod saves {
         assert_eq!((gb.cell_width, gb.cell_height), (2, 2));
 
         let bytes = save.write();
-        let back = SlotSave::read(&bytes, &SlotLayout::new(SaveGeneration::G2022)).unwrap();
+        let back = SlotSave::read(&bytes, &SlotLayout::new(save.generation)).unwrap();
         let mut t = session(&a, assets());
         t.load_slot(&back).unwrap();
         assert_eq!(t.layers.len(), 3);
@@ -3144,9 +3149,9 @@ mod saves {
     #[test]
     fn the_switch_byte_tail_of_the_first_2014_build_sets_effects_and_modes() {
         use crate::screens::config::*;
-        use bsxx_format::save::SaveGeneration;
-        let a = script();
-        let mut s = running(&a);
+        let mut a = script();
+        a.minor = Some(1);
+        let mut s = game(&a, "[main window]\nwidth = 8\n", false);
         s.options.effects = FX_AHE | FX_JERK;
         let mut c = s.save_common();
         c.generation = SaveGeneration::G2014;
@@ -3186,6 +3191,125 @@ mod saves {
         ]
         .concat();
         assert_eq!(got, want.to_vec());
+    }
+
+    /// `running` with a `bsxx.cfg`, and with a Lua `boot` script or not.
+    fn game(a: &Asm, cfg: &str, lua: bool) -> Session {
+        let mut m = assets();
+        m.files.insert("bsxx.cfg".into(), cfg.into());
+        if lua {
+            m.embeds.insert("boot".into(), b"x = 1".to_vec());
+        }
+        let mut s = session(a, m);
+        s.set_sound(sound());
+        assert_eq!(s.run_until_blocked(1000).unwrap(), Stop::Message);
+        s
+    }
+
+    const LATER: &str = "[main window]\nbgmselect db = b\nliquid mode = zetsurin\n";
+
+    #[test]
+    fn new_files_take_the_layout_of_the_engine() {
+        // Script version, Lua: layout, label field, liquid level.
+        for (minor, lua, want, liquid) in [
+            (1, false, SaveGeneration::G2014, 0x7FFF_FFFF),
+            (2, false, SaveGeneration::G2014, 2),
+            (3, false, SaveGeneration::G2020, 2),
+            (3, true, SaveGeneration::G2022, 2),
+        ] {
+            let mut a = script();
+            a.minor = Some(minor);
+            let s = game(&a, LATER, lua);
+            let slot = s.save_slot();
+            assert_eq!(slot.generation, want);
+            assert_eq!(slot.lua.is_some(), lua);
+            assert_eq!(slot.vm.label.is_some(), minor == 3);
+            let bytes = slot.write();
+            assert_eq!(s.slot_layout_for(&bytes).unwrap().generation, want);
+            let back = SlotSave::read(&bytes, &SlotLayout::new(want)).unwrap();
+            assert_eq!(back.write(), bytes);
+            assert_eq!(back.vm, slot.vm);
+            let c = s.save_common();
+            assert_eq!((c.generation, c.liquid), (want, liquid));
+            assert_eq!(c.lua.is_some(), lua);
+            assert_eq!(c.option_flags, s.options.effects);
+        }
+    }
+
+    #[test]
+    fn a_new_file_of_the_first_2014_build_has_its_switch_bytes() {
+        use crate::screens::config::*;
+        let mut a = script();
+        a.minor = Some(1);
+        let mut s = game(&a, "[main window]\nwidth = 8\n", false);
+        s.options.effects =
+            FX_ALL | FX_BLINK | FX_PARTS_ANIME | FX_CUTIN_ANIME | FX_CUTIN | FX_X_COUNTDOWN;
+        s.options.effects |= FX_STEAM;
+        // The bytes a real file of 黒の教室 starts with.
+        let c = s.save_common();
+        assert_eq!(c.option_flags.to_le_bytes(), [1, 1, 1, 1]);
+        assert_eq!(c.mode_bytes, [0, 1, 0, 1]);
+        assert_eq!(c.bgm_selector.to_le_bytes(), [1, 0, 0, 0]);
+    }
+
+    #[test]
+    fn small_effect_words_of_the_later_builds_stay_words() {
+        let mut a = script();
+        a.minor = Some(1);
+        let mut s = game(&a, LATER, false);
+        let mut c = s.save_common();
+        c.option_flags = 1;
+        c.mode_bytes = [0, 1, 0, 0];
+        s.load_common(&c).unwrap();
+        assert_eq!(s.options.effects, 1);
+        assert!(s.options.cease_skip && !s.auto);
+        assert_eq!(s.save_common().write(), c.write());
+    }
+
+    #[test]
+    fn files_in_the_wrong_layout_are_taken_over() {
+        // Older versions of this player wrote every game's files with Lua
+        // text and the label.
+        for (minor, cfg) in [(1, LATER), (1, "[main window]\nwidth = 8\n"), (3, LATER)] {
+            let mut a = script();
+            a.minor = Some(minor);
+            let s = game(&a, cfg, false);
+            let (slot, common) = (s.save_slot(), s.save_common());
+
+            let mut wrong = slot.clone();
+            wrong.generation = SaveGeneration::G2022;
+            wrong.vm.label = Some(0);
+            wrong.lua = Some(bsxx_format::save::LuaText::from_text("{}"));
+            let bytes = wrong.write();
+            let mut wrong_common = common.clone();
+            wrong_common.generation = SaveGeneration::G2022;
+            wrong_common.lua = wrong.lua.clone();
+            wrong_common.liquid = 0;
+            wrong_common.option_flags = 0x8000_0021;
+            wrong_common.mode_bytes = [1, 0, 1, 2];
+            wrong_common.bgm_selector = 0;
+
+            let mut t = game(&a, cfg, false);
+            let layout = t.slot_layout_for(&bytes).unwrap();
+            assert_eq!(layout.generation, SaveGeneration::G2022);
+            t.load_common(&wrong_common).unwrap();
+            assert_eq!(t.options.effects & 0x8000_0021, 0x8000_0021);
+            assert!(t.auto && t.options.skip_unread);
+            assert_eq!(t.options.voice_mode, 2);
+            t.load_slot(&SlotSave::read(&bytes, &layout).unwrap())
+                .unwrap();
+            assert_eq!(t.save_slot().write().len(), slot.write().len());
+            assert_eq!(t.save_slot().generation, slot.generation);
+            let back = t.save_common();
+            assert_eq!(back.write().len(), common.write().len());
+            assert_eq!(back.liquid, common.liquid);
+            // The settings survive, in the form of the build.
+            let mut u = game(&a, cfg, false);
+            u.load_common(&back).unwrap();
+            // 黒の教室 has no byte for the bits above steam.
+            assert_eq!(u.options.effects & 0x8000_00BF, 0x8000_0021);
+            assert!(u.auto && u.options.skip_unread && !u.options.cease_skip);
+        }
     }
 
     #[test]

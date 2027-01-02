@@ -91,11 +91,17 @@ pub fn default_window_color(o: &mut Options, cfg: &GameCfg) {
 /// 10, 11 and 12; `extend` in `[config screen]` adds the cut-in, under hair
 /// and ahe switches; otherwise a `[detailed effect setting]` adds the cut-in
 /// and its `additional default enable` list names `hair_mode` and `ahe_mode`
-/// to switch those on. The older programs (`classic`) start from the master
-/// switch and bits 0, 1, 2, 4 and 7, with the cut-in added when the
-/// detailed section exists.
-pub fn default_effects(cfg: Option<&GameCfg>, classic: bool) -> u32 {
-    let mut v = if classic { 0x8000_0097 } else { 0x8000_1D97 };
+/// to switch those on. The older programs (`classic`, with their script
+/// version) start from the master switch and bits 0, 1, 2, 4 and 7, from
+/// script 3.2 on also 9 to 11, with the cut-in added when the detailed
+/// section exists.
+pub fn default_effects(cfg: Option<&GameCfg>, classic: Option<(u8, u8)>) -> u32 {
+    let mut v = match classic {
+        None => 0x8000_1D97,
+        Some(v) if v >= (3, 2) => 0x8000_0E97,
+        Some(_) => 0x8000_0097,
+    };
+    let classic = classic.is_some();
     let Some(c) = cfg else { return v };
     let detail = c.section("detailed effect setting");
     if classic {
@@ -123,11 +129,12 @@ pub fn default_effects(cfg: Option<&GameCfg>, classic: bool) -> u32 {
 /// What the reset button does (Read): every option goes back to its default.
 /// The screen mode stays.
 pub fn reset_options(o: &mut Options, cfg: Option<&GameCfg>) {
-    reset_options_for(o, cfg, false);
+    reset_options_for(o, cfg, None);
 }
 
-/// `reset_options` for the older classic config screen when `classic`.
-pub fn reset_options_for(o: &mut Options, cfg: Option<&GameCfg>, classic: bool) {
+/// `reset_options` for the older classic config screen when `classic`
+/// (see [`default_effects`]).
+pub fn reset_options_for(o: &mut Options, cfg: Option<&GameCfg>, classic: Option<(u8, u8)>) {
     o.wipe = true;
     o.text_speed = DEFAULT_SPEED;
     o.auto_factor = f64::from(DEFAULT_SPEED);
@@ -1093,13 +1100,14 @@ mod tests {
     #[test]
     fn default_effects_follow_the_cfg() {
         let cfg = |t: &str| GameCfg::parse(t.as_bytes()).unwrap();
-        assert_eq!(default_effects(None, false), 0x8000_1D97);
-        assert_eq!(default_effects(None, true), 0x8000_0097);
+        assert_eq!(default_effects(None, None), 0x8000_1D97);
+        assert_eq!(default_effects(None, Some((3, 1))), 0x8000_0097);
+        assert_eq!(default_effects(None, Some((3, 2))), 0x8000_0E97);
         let c = cfg("[config screen]\nextend = 1\n");
-        assert_eq!(default_effects(Some(&c), false), 0x8000_1D97 | 0x68);
+        assert_eq!(default_effects(Some(&c), None), 0x8000_1D97 | 0x68);
         let c = cfg("[detailed effect setting]\nadditional default enable = hair_mode\n");
-        assert_eq!(default_effects(Some(&c), false), 0x8000_1D97 | 0x28);
-        assert_eq!(default_effects(Some(&c), true), 0x8000_0097 | 8);
+        assert_eq!(default_effects(Some(&c), None), 0x8000_1D97 | 0x28);
+        assert_eq!(default_effects(Some(&c), Some((3, 1))), 0x8000_0097 | 8);
     }
 
     #[test]

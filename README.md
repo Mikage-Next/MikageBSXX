@@ -71,6 +71,7 @@ Run `cargo test --workspace` before committing. The packaging scripts for the ph
 - [Engine and games](docs/engine.md), [runtime](docs/runtime.md), [script VM](docs/vm.md), [sound](docs/sound.md)
 - [File formats](docs/formats.md), [saves](docs/saves.md)
 - [Traces](docs/trace.md), [open guesses](docs/guesses.md)
+- [Architecture decisions](docs/adr/README.md)
 - Engine builds: [2012](docs/builds/engine-2012.md), [2014 to 2020](docs/builds/engine-2014-20.md), [2022 to 2025](docs/builds/engine-2022-25.md), [侵蝕 address tables](docs/builds/snskdl-2023.md)
 
 ## Crates

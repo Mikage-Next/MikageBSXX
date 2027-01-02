@@ -1193,11 +1193,11 @@ fn snap(a: &[&str]) -> Res {
         let common = file.with_file_name("common.dat");
         if common.is_file() {
             let data = fs::read(&common)?;
-            let c = save::CommonSave::read(&data, &save::CommonLayout::guess(&data)?)?;
+            let c = save::CommonSave::read(&data, &s.common_layout_for(&data)?)?;
             s.load_common(&c)?;
         }
         let data = fs::read(file)?;
-        let slot = save::SlotSave::read(&data, &save::SlotLayout::guess(&data)?)?;
+        let slot = save::SlotSave::read(&data, &s.slot_layout_for(&data)?)?;
         s.load_slot(&slot)?;
         out!("loaded {f}: {} layers", s.visible_layers());
     }
@@ -1206,9 +1206,10 @@ fn snap(a: &[&str]) -> Res {
         s.options.save_dir = Some(dir.to_path_buf());
         // The common file holds the sort mode and the last slot.
         if let Ok(data) = fs::read(dir.join("common.dat")) {
-            match save::CommonLayout::guess(&data)
-                .and_then(|l| save::CommonSave::read(&data, &l))
+            match s
+                .common_layout_for(&data)
                 .map_err(|e| e.to_string())
+                .and_then(|l| save::CommonSave::read(&data, &l).map_err(|e| e.to_string()))
                 .and_then(|c| s.load_common(&c).map_err(|e| e.to_string()))
             {
                 Ok(()) => out!("loaded {d}/common.dat"),
